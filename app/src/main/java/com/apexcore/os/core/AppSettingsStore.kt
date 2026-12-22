@@ -5,13 +5,6 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.apexcore.os.ui.theme.AppThemeMode
 
-enum class AiProvider(val label: String, val defaultModel: String) {
-    GEMINI("Gemini (Free Tier)", "gemini-2.5-flash"),
-    OPENROUTER("OpenRouter", "google/gemini-2.0-flash-exp:free"),
-    OPENCODE("OpenCode / Custom", "opencode/big-pickle"),
-    OPENCLAW("OpenClaw Bridge", "openclaw-default")
-}
-
 class AppSettingsStore(context: Context) {
 
     private val prefs = context.getSharedPreferences("apexcore_ui_prefs", Context.MODE_PRIVATE)
@@ -31,15 +24,25 @@ class AppSettingsStore(context: Context) {
 
     var themeMode: AppThemeMode
         get() = runCatching {
-            AppThemeMode.valueOf(prefs.getString("theme_mode", AppThemeMode.MINIMAL_LIGHT.name)!!)
-        }.getOrDefault(AppThemeMode.MINIMAL_LIGHT)
+            AppThemeMode.valueOf(prefs.getString("theme_mode", AppThemeMode.WARM_CREAM.name)!!)
+        }.getOrDefault(AppThemeMode.WARM_CREAM)
         set(value) { prefs.edit().putString("theme_mode", value.name).apply() }
 
-    var activeProvider: AiProvider
-        get() = runCatching {
-            AiProvider.valueOf(prefs.getString("active_provider", AiProvider.GEMINI.name)!!)
-        }.getOrDefault(AiProvider.GEMINI)
-        set(value) { prefs.edit().putString("active_provider", value.name).apply() }
+    var activeProviderId: String
+        get() = prefs.getString("active_provider_id", "opencode") ?: "opencode"
+        set(value) { prefs.edit().putString("active_provider_id", value).apply() }
+
+    var activeProviderName: String
+        get() = prefs.getString("active_provider_name", "OpenCode Zen (Default Free)") ?: "OpenCode Zen (Default Free)"
+        set(value) { prefs.edit().putString("active_provider_name", value).apply() }
+
+    var activeApiBase: String
+        get() = prefs.getString("active_api_base", "https://opencode.ai/zen/v1") ?: "https://opencode.ai/zen/v1"
+        set(value) { prefs.edit().putString("active_api_base", value.trim()).apply() }
+
+    var activeModelId: String
+        get() = prefs.getString("active_model_id", "big-pickle") ?: "big-pickle"
+        set(value) { prefs.edit().putString("active_model_id", value.trim()).apply() }
 
     var enabledAgents: Set<AgentRole>
         get() {
@@ -63,44 +66,17 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getString("workspace_path", "/sdcard/ApexProjects") ?: "/sdcard/ApexProjects"
         set(value) { prefs.edit().putString("workspace_path", value.trim()).apply() }
 
-    var geminiModel: String
-        get() = prefs.getString("gemini_model", AiProvider.GEMINI.defaultModel) ?: AiProvider.GEMINI.defaultModel
-        set(value) { prefs.edit().putString("gemini_model", value.trim()).apply() }
+    fun getApiKey(providerId: String): String =
+        securePrefs.getString("provider_key_$providerId", "") ?: ""
 
-    var openRouterModel: String
-        get() = prefs.getString("openrouter_model", AiProvider.OPENROUTER.defaultModel) ?: AiProvider.OPENROUTER.defaultModel
-        set(value) { prefs.edit().putString("openrouter_model", value.trim()).apply() }
+    fun setApiKey(providerId: String, key: String) {
+        securePrefs.edit().putString("provider_key_$providerId", key.trim()).apply()
+    }
 
-    var openCodeEndpoint: String
-        get() = prefs.getString("opencode_endpoint", "https://api.opencode.ai/v1/chat/completions")
-            ?: "https://api.opencode.ai/v1/chat/completions"
-        set(value) { prefs.edit().putString("opencode_endpoint", value.trim()).apply() }
-
-    var openCodeModel: String
-        get() = prefs.getString("opencode_model", AiProvider.OPENCODE.defaultModel) ?: AiProvider.OPENCODE.defaultModel
-        set(value) { prefs.edit().putString("opencode_model", value.trim()).apply() }
-
-    var openClawUrl: String
-        get() = prefs.getString("openclaw_url", "http://127.0.0.1:18789/v1/chat/completions")
-            ?: "http://127.0.0.1:18789/v1/chat/completions"
-        set(value) { prefs.edit().putString("openclaw_url", value.trim()).apply() }
-
-    var geminiApiKey: String
-        get() = securePrefs.getString("gemini_api_key", "") ?: ""
-        set(value) { securePrefs.edit().putString("gemini_api_key", value.trim()).apply() }
-
-    var openRouterApiKey: String
-        get() = securePrefs.getString("openrouter_api_key", "") ?: ""
-        set(value) { securePrefs.edit().putString("openrouter_api_key", value.trim()).apply() }
-
-    var openCodeApiKey: String
-        get() = securePrefs.getString("opencode_api_key", "") ?: ""
-        set(value) { securePrefs.edit().putString("opencode_api_key", value.trim()).apply() }
-
-    fun currentModelName(): String = when (activeProvider) {
-        AiProvider.GEMINI -> geminiModel
-        AiProvider.OPENROUTER -> openRouterModel
-        AiProvider.OPENCODE -> openCodeModel
-        AiProvider.OPENCLAW -> "OpenClaw Gateway"
+    fun selectProvider(provider: CatalogProvider, model: CatalogModel) {
+        activeProviderId = provider.id
+        activeProviderName = provider.name
+        activeApiBase = provider.apiBase.ifBlank { "https://api.openai.com/v1" }
+        activeModelId = model.id
     }
 }

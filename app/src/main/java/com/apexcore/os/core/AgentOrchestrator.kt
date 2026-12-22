@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import com.apexcore.os.phone.ApexAccessibilityService
 import com.apexcore.os.phone.FileWorkspaceManager
+import com.apexcore.os.phone.PythonRunner
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -11,7 +12,7 @@ import kotlinx.coroutines.delay
 
 enum class AgentRole(val title: String, val subtitle: String) {
     OPENCLAW("OpenClaw", "Gateway & Task Router"),
-    OPENCODE("OpenCode", "Coding & File Workspace"),
+    OPENCODE("OpenCode", "Coding, Files & Providers"),
     ANTIGRAVITY("Antigravity", "Reasoning & Verification"),
     SKYSURF_ADB("SkySurf + ADB", "Screen & Device Control")
 }
@@ -35,10 +36,9 @@ data class ExecutionOutcome(
 )
 
 /**
- * Live Morph & Split Orchestrator:
- * - Gathers real device context (screen nodes + workspace status) in parallel.
- * - Calls the configured AI provider via LiveBrainClient.
- * - Parses and executes real Accessibility & File actions (guarded by RiskGuard).
+ * Multi-Step Autonomous Morph & Split Orchestrator:
+ * - Gathers live screen + workspace context in parallel.
+ * - Runs up to 5 autonomous AI -> Action -> Observation turns until finished.
  */
 class AgentOrchestrator {
 
@@ -69,19 +69,18 @@ class AgentOrchestrator {
         val screenLines = svc?.readScreenSummary().orEmpty()
         val hasStorage = FileWorkspaceManager.hasStorageAccess(context)
 
-        // Step 1: Parallel context & worker preparation
         val workerJobs = targets.map { role ->
             async {
-                onWorkerUpdate(WorkerResult(role, "Running", "Working..."))
+                onWorkerUpdate(WorkerResult(role, "Running", "Preparing..."))
                 val res = when (role) {
-                    AgentRole.OPENCLAW -> WorkerResult(role, "Ready", "${store.activeProvider.label} · ${store.currentModelName()}")
+                    AgentRole.OPENCLAW -> WorkerResult(role, "Ready", "${store.activeProviderName} · ${store.activeModelId}")
                     AgentRole.OPENCODE -> {
-                        val filesNote = if (hasStorage) "Workspace ready (${store.workspacePath})" else "Storage permission off"
+                        val filesNote = if (hasStorage) "Files ready (${store.workspacePath})" else "Storage permission off"
                         WorkerResult(role, "Ready", filesNote)
                     }
-                    AgentRole.ANTIGRAVITY -> WorkerResult(role, "Thinking", "Sending prompt to ${store.currentModelName()}...")
+                    AgentRole.ANTIGRAVITY -> WorkerResult(role, "Thinking", "Calling ${store.activeModelId}...")
                     AgentRole.SKYSURF_ADB -> {
-                        val a11y = if (svc != null) "${screenLines.size} screen items read" else "Accessibility off"
+                        val a11y = if (svc != null) "${screenLines.size} screen items" else "Accessibility off"
                         WorkerResult(role, "Ready", a11y)
                     }
                 }
@@ -91,14 +90,13 @@ class AgentOrchestrator {
         }
         val initialWorkers = workerJobs.awaitAll()
 
-        // Step 2: Build grounded prompt with real screen & workspace context
         val systemPrompt = """
-            You are Apex Core OS, a concise Android multi-agent assistant.
+            You are Apex Core OS, an autonomous Android multi-agent assistant.
             Active Agents: ${targets.joinToString { it.title }}
             Workspace Path: ${store.workspacePath} (Storage Access: $hasStorage)
             Accessibility Connected: ${svc != null}
 
-            If the user wants you to act on the phone or files, include one or more action lines at the end using EXACTLY these formats:
+            If you need to inspect files, run Python, or control the phone, emit ACTION lines (one per line) and wait for the observation:
             ACTION: OPEN <app name>
             ACTION: TAP <node id or label>
             ACTION: TYPE <node id> | <text>
@@ -107,53 +105,87 @@ class AgentOrchestrator {
             ACTION: HOME
             ACTION: FILE_LIST <directory path>
             ACTION: FILE_READ <file path>
-            ACTION: FILE_WRITE <file path> | <single-line content>
+            ACTION: FILE_WRITE <file path> | <content>
+            ACTION: PYTHON_RUN <single-line python code>
 
-            Keep your reply clear, helpful, and in English.
+            When the task is complete and no more actions are needed, give your final clear English reply without any ACTION: lines.
         """.trimIndent()
 
-        val fullUserPrompt = buildString {
-            if (historySnippet.isNotBlank()) append("Recent context:\n$historySnippet\n\n")
-            if (screenLines.isNotEmpty()) append("Current screen elements:\n${screenLines.joinToString("\n")}\n\n")
-            append("User request: $prompt")
-        }
-
-        val aiResult = LiveBrainClient.ask(store, systemPrompt, fullUserPrompt)
-        val rawReply = aiResult.getOrElse { err ->
-            val updated = initialWorkers.map {
-                if (it.role == AgentRole.ANTIGRAVITY || it.role == AgentRole.OPENCODE) {
-                    it.copy(status = "Error", summary = err.message ?: "API failed")
-                } else it
-            }
-            updated.forEach(onWorkerUpdate)
-            return@coroutineScope ExecutionOutcome(
-                reply = "Could not reach ${store.activeProvider.label}: ${err.message}",
-                workers = updated,
-                actionLogs = emptyList()
+        val turns = mutableListOf(
+            ChatTurn(
+                role = "user",
+                text = buildString {
+                    if (historySnippet.isNotBlank()) append("Recent context:\n$historySnippet\n\n")
+                    if (screenLines.isNotEmpty()) append("Current screen elements:\n${screenLines.joinToString("\n")}\n\n")
+                    append("User request: $prompt")
+                }
             )
-        }
+        )
 
-        // Step 3: Execute any ACTION: lines returned by the AI
-        val actionLogs = mutableListOf<String>()
-        val cleanLines = mutableListOf<String>()
-        for (line in rawReply.lines()) {
-            val trimmed = line.trim()
-            if (trimmed.startsWith("ACTION:", ignoreCase = true)) {
-                val cmd = trimmed.substringAfter(":").trim()
-                val log = runAction(svc, cmd)
-                actionLogs.add(log)
-                delay(250)
-            } else {
-                cleanLines.add(line)
+        val allActionLogs = mutableListOf<String>()
+        var finalReply = "Done."
+
+        // Multi-step autonomous loop (up to 5 steps)
+        for (step in 1..5) {
+            val aiResult = LiveBrainClient.ask(store, systemPrompt, turns)
+            val rawReply = aiResult.getOrElse { err ->
+                val updated = initialWorkers.map {
+                    if (it.role == AgentRole.ANTIGRAVITY || it.role == AgentRole.OPENCODE) {
+                        it.copy(status = "Error", summary = err.message ?: "API failed")
+                    } else it
+                }
+                updated.forEach(onWorkerUpdate)
+                return@coroutineScope ExecutionOutcome(
+                    reply = "Could not reach ${store.activeProviderName}: ${err.message}",
+                    workers = updated,
+                    actionLogs = allActionLogs
+                )
             }
+
+            turns.add(ChatTurn("assistant", rawReply))
+
+            val stepActions = mutableListOf<String>()
+            val cleanLines = mutableListOf<String>()
+            for (line in rawReply.lines()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("ACTION:", ignoreCase = true)) {
+                    stepActions.add(trimmed.substringAfter(":").trim())
+                } else {
+                    cleanLines.add(line)
+                }
+            }
+
+            finalReply = cleanLines.joinToString("\n").trim().ifBlank { finalReply }
+            if (stepActions.isEmpty()) break
+
+            val observations = mutableListOf<String>()
+            for (cmd in stepActions) {
+                val obs = runAction(context, svc, cmd)
+                allActionLogs.add("Step $step: $obs")
+                observations.add(obs)
+                delay(300)
+            }
+
+            val updatedScreen = svc?.readScreenSummary().orEmpty()
+            turns.add(
+                ChatTurn(
+                    role = "user",
+                    text = buildString {
+                        append("Action observations:\n${observations.joinToString("\n")}")
+                        if (updatedScreen.isNotEmpty()) {
+                            append("\n\nUpdated screen elements:\n${updatedScreen.joinToString("\n")}")
+                        }
+                    }
+                )
+            )
         }
 
         val finalWorkers = initialWorkers.map { w ->
             when (w.role) {
-                AgentRole.ANTIGRAVITY -> w.copy(status = "Done", summary = "Answered via ${store.currentModelName()}")
+                AgentRole.ANTIGRAVITY -> w.copy(status = "Done", summary = "Completed via ${store.activeModelId}")
                 AgentRole.SKYSURF_ADB -> w.copy(
                     status = "Done",
-                    summary = if (actionLogs.isEmpty()) w.summary else "${actionLogs.size} action(s) executed"
+                    summary = if (allActionLogs.isEmpty()) w.summary else "${allActionLogs.size} action(s) executed"
                 )
                 else -> w.copy(status = "Done")
             }
@@ -161,13 +193,17 @@ class AgentOrchestrator {
         finalWorkers.forEach(onWorkerUpdate)
 
         ExecutionOutcome(
-            reply = cleanLines.joinToString("\n").trim().ifBlank { "Done." },
+            reply = finalReply,
             workers = finalWorkers,
-            actionLogs = actionLogs
+            actionLogs = allActionLogs
         )
     }
 
-    private fun runAction(svc: ApexAccessibilityService?, cmd: String): String {
+    private suspend fun runAction(
+        context: Context,
+        svc: ApexAccessibilityService?,
+        cmd: String
+    ): String {
         val upper = cmd.uppercase()
         return when {
             upper.startsWith("OPEN ") -> {
@@ -221,6 +257,13 @@ class AgentOrchestrator {
                 else FileWorkspaceManager.writeFile(parts[0].trim(), parts[1].trim()).fold(
                     onSuccess = { it },
                     onFailure = { "File write error: ${it.message}" }
+                )
+            }
+            upper.startsWith("PYTHON_RUN ") -> {
+                val code = cmd.substring(11).trim()
+                PythonRunner.runScript(code, context.cacheDir).fold(
+                    onSuccess = { "Python output:\n$it" },
+                    onFailure = { "Python error: ${it.message}" }
                 )
             }
             else -> "Ignored unknown action: $cmd"

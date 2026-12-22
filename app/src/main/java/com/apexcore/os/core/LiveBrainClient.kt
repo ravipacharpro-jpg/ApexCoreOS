@@ -7,40 +7,42 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+data class ChatTurn(val role: String, val text: String)
+
 /**
- * Real HTTP client for Gemini, OpenRouter, OpenCode, and OpenClaw Gateway.
+ * Universal HTTP client supporting Gemini, OpenCode Zen (free + key),
+ * OpenRouter, Groq, OpenClaw, and 350+ models.dev OpenAI-compatible providers.
  */
 object LiveBrainClient {
 
     suspend fun ask(
         store: AppSettingsStore,
         systemPrompt: String,
-        userPrompt: String
+        turns: List<ChatTurn>
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            when (store.activeProvider) {
-                AiProvider.GEMINI -> callGemini(store.geminiApiKey, store.geminiModel, systemPrompt, userPrompt)
-                AiProvider.OPENROUTER -> callOpenAiCompatible(
-                    endpoint = "https://openrouter.ai/api/v1/chat/completions",
-                    apiKey = store.openRouterApiKey,
-                    model = store.openRouterModel,
-                    systemPrompt = systemPrompt,
-                    userPrompt = userPrompt
-                )
-                AiProvider.OPENCODE -> callOpenAiCompatible(
-                    endpoint = store.openCodeEndpoint,
-                    apiKey = store.openCodeApiKey,
-                    model = store.openCodeModel,
-                    systemPrompt = systemPrompt,
-                    userPrompt = userPrompt
-                )
-                AiProvider.OPENCLAW -> callOpenAiCompatible(
-                    endpoint = store.openClawUrl,
-                    apiKey = store.openCodeApiKey,
-                    model = "openclaw",
-                    systemPrompt = systemPrompt,
-                    userPrompt = userPrompt
-                )
+            val providerId = store.activeProviderId
+            val apiKey = store.getApiKey(providerId)
+            val modelId = store.activeModelId
+            val apiBase = store.activeApiBase.trimEnd('/')
+
+            when (providerId) {
+                "google" -> callGemini(apiKey, modelId, systemPrompt, turns)
+                else -> {
+                    val endpoint = if (apiBase.endsWith("/chat/completions")) {
+                        apiBase
+                    } else {
+                        "${apiBase.ifBlank { "https://api.openai.com/v1" }}/chat/completions"
+                    }
+                    callOpenAiCompatible(
+                        providerId = providerId,
+                        endpoint = endpoint,
+                        apiKey = apiKey,
+                        model = modelId,
+                        systemPrompt = systemPrompt,
+                        turns = turns
+                    )
+                }
             }
         }
     }
@@ -49,27 +51,28 @@ object LiveBrainClient {
         apiKey: String,
         model: String,
         systemPrompt: String,
-        userPrompt: String
+        turns: List<ChatTurn>
     ): String {
-        if (apiKey.isBlank()) error("Add your Gemini API Key in Settings → AI & API Keys.")
-        val cleanModel = model.ifBlank { AiProvider.GEMINI.defaultModel }
+        if (apiKey.isBlank()) error("Add your Google Gemini API Key in Settings → Providers & Models.")
+        val cleanModel = model.ifBlank { "gemini-2.5-flash" }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+        val contents = JSONArray()
+        for (turn in turns) {
+            contents.put(
+                JSONObject()
+                    .put("role", if (turn.role == "assistant") "model" else "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", turn.text)))
+            )
+        }
         val body = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                )
-            )
+            .put("contents", contents)
 
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 12000
-            readTimeout = 30000
+            readTimeout = 35000
             setRequestProperty("Content-Type", "application/json")
             outputStream.use { it.write(body.toString().toByteArray()) }
         }
@@ -88,30 +91,36 @@ object LiveBrainClient {
     }
 
     private fun callOpenAiCompatible(
+        providerId: String,
         endpoint: String,
         apiKey: String,
         model: String,
         systemPrompt: String,
-        userPrompt: String
+        turns: List<ChatTurn>
     ): String {
-        if (endpoint.isBlank()) error("Set an API endpoint in Settings → AI & API Keys.")
-        if (apiKey.isBlank() && !endpoint.startsWith("http://127.0.0.1") && !endpoint.startsWith("http://localhost")) {
-            error("Add your API Key in Settings → AI & API Keys.")
+        val allowsNoKey = providerId == "opencode" ||
+            providerId == "openclaw" ||
+            endpoint.startsWith("http://127.0.0.1") ||
+            endpoint.startsWith("http://localhost")
+        if (apiKey.isBlank() && !allowsNoKey) {
+            error("Add your API Key for $providerId in Settings → Providers & Models.")
+        }
+
+        val messages = JSONArray().put(
+            JSONObject().put("role", "system").put("content", systemPrompt)
+        )
+        for (turn in turns) {
+            messages.put(JSONObject().put("role", turn.role).put("content", turn.text))
         }
         val body = JSONObject()
             .put("model", model)
-            .put(
-                "messages",
-                JSONArray()
-                    .put(JSONObject().put("role", "system").put("content", systemPrompt))
-                    .put(JSONObject().put("role", "user").put("content", userPrompt))
-            )
+            .put("messages", messages)
 
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 12000
-            readTimeout = 30000
+            readTimeout = 35000
             setRequestProperty("Content-Type", "application/json")
             if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
             outputStream.use { it.write(body.toString().toByteArray()) }
@@ -122,7 +131,7 @@ object LiveBrainClient {
         if (code !in 200..299) {
             val msg = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }
                 .getOrDefault("Provider HTTP $code")
-            error(msg)
+            error("$msg (Check API key or choose another free model in Settings)")
         }
         val json = JSONObject(raw)
         val choices = json.optJSONArray("choices") ?: error("No choices returned by provider.")

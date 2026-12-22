@@ -5,6 +5,7 @@ import android.accessibilityservice.AccessibilityService
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -87,12 +88,15 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
     val scope = rememberCoroutineScope()
     val orchestrator = remember { AgentOrchestrator() }
 
-    // Persistent states backed by AppSettingsStore
     var themeMode by remember { mutableStateOf(store.themeMode) }
-    var activeProvider by remember { mutableStateOf(store.activeProvider) }
+    var activeProviderName by remember { mutableStateOf(store.activeProviderName) }
+    var activeModelId by remember { mutableStateOf(store.activeModelId) }
     var enabledAgents by remember { mutableStateOf(store.enabledAgents) }
     var adbEnabled by remember { mutableStateOf(store.adbEnabled) }
     var ttsEnabled by remember { mutableStateOf(store.ttsEnabled) }
+
+    var providers by remember { mutableStateOf(ProviderCatalog.builtInProviders) }
+    var loadingCatalog by remember { mutableStateOf(false) }
 
     var currentTab by remember { mutableIntStateOf(0) }
     var feed by remember { mutableStateOf<List<FeedEntry>>(emptyList()) }
@@ -109,9 +113,9 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
     var ghSession by remember { mutableStateOf(authManager.getSession()) }
     var ghRepos by remember { mutableStateOf<List<String>>(emptyList()) }
     var showGitHubDialog by remember { mutableStateOf(false) }
+    var selectedProviderDialog by remember { mutableStateOf<CatalogProvider?>(null) }
     var isListening by remember { mutableStateOf(false) }
 
-    // TextToSpeech engine
     val tts = remember {
         var engine: TextToSpeech? = null
         engine = TextToSpeech(context) { status ->
@@ -130,9 +134,13 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
         if (ghSession.connected) {
             ghRepos = authManager.fetchRepos().getOrDefault(emptyList())
         }
+        loadingCatalog = true
+        ProviderCatalog.fetchAllProviders().onSuccess { list ->
+            providers = list
+        }
+        loadingCatalog = false
     }
 
-    // Refresh permission badges whenever user switches to Settings or Home
     LaunchedEffect(currentTab) {
         hasStorage = FileWorkspaceManager.hasStorageAccess(context)
         a11yConnected = ApexAccessibilityService.isConnected()
@@ -280,7 +288,7 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                         Column {
                             Text("Apex Core OS", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                "${activeProvider.label} · ${store.currentModelName()}",
+                                "$activeProviderName · $activeModelId",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -314,7 +322,7 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                         selected = currentTab == 1,
                         onClick = { currentTab = 1 },
                         icon = { Icon(Icons.Outlined.Hub, contentDescription = null) },
-                        label = { Text("Agents") }
+                        label = { Text("Providers") }
                     )
                     NavigationBarItem(
                         selected = currentTab == 2,
@@ -367,11 +375,14 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                         },
                         onMicClick = { onMicClicked() }
                     )
-                    1 -> AgentsTab(
+                    1 -> ProvidersAndAgentsTab(
+                        store = store,
+                        providers = providers,
+                        loadingCatalog = loadingCatalog,
+                        activeProviderId = store.activeProviderId,
+                        activeModelId = activeModelId,
                         enabledAgents = enabledAgents,
-                        activeProvider = activeProvider,
-                        activeModel = store.currentModelName(),
-                        onToggle = { role ->
+                        onToggleAgent = { role ->
                             val next = if (role in enabledAgents && enabledAgents.size > 1) {
                                 enabledAgents - role
                             } else {
@@ -379,6 +390,14 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                             }
                             enabledAgents = next
                             store.enabledAgents = next
+                        },
+                        onSelectProvider = { selectedProviderDialog = it },
+                        onRefreshCatalog = {
+                            scope.launch {
+                                loadingCatalog = true
+                                ProviderCatalog.fetchAllProviders(forceRefresh = true).onSuccess { providers = it }
+                                loadingCatalog = false
+                            }
                         }
                     )
                     2 -> SettingsTab(
@@ -387,11 +406,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                         onThemeChange = {
                             themeMode = it
                             store.themeMode = it
-                        },
-                        activeProvider = activeProvider,
-                        onProviderChange = {
-                            activeProvider = it
-                            store.activeProvider = it
                         },
                         ttsEnabled = ttsEnabled,
                         onToggleTts = {
@@ -419,6 +433,27 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                     )
                 }
             }
+        }
+
+        selectedProviderDialog?.let { provider ->
+            ProviderConfigDialog(
+                provider = provider,
+                initialKey = store.getApiKey(provider.id),
+                currentModelId = if (store.activeProviderId == provider.id) activeModelId else provider.models.first().id,
+                onDismiss = { selectedProviderDialog = null },
+                onOpenDocs = {
+                    if (provider.docUrl.isNotBlank()) {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(provider.docUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                },
+                onSave = { key, model ->
+                    store.setApiKey(provider.id, key)
+                    store.selectProvider(provider, model)
+                    activeProviderName = store.activeProviderName
+                    activeModelId = store.activeModelId
+                    selectedProviderDialog = null
+                }
+            )
         }
 
         if (showGitHubDialog) {
@@ -546,7 +581,7 @@ private fun ColumnScope.HomeTab(
                         Text("Ready when you are", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Add your Gemini, OpenRouter, or OpenCode key in Settings → AI & API Keys, or test fast commands like 'open Chrome' and 'scroll down'.",
+                            "OpenCode Zen free models are ready by default, or pick from 350+ providers in the Providers tab. You can also test fast commands like 'open Chrome' or 'scroll down'.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -643,48 +678,110 @@ private fun ColumnScope.HomeTab(
 }
 
 @Composable
-private fun AgentsTab(
+private fun ProvidersAndAgentsTab(
+    store: AppSettingsStore,
+    providers: List<CatalogProvider>,
+    loadingCatalog: Boolean,
+    activeProviderId: String,
+    activeModelId: String,
     enabledAgents: Set<AgentRole>,
-    activeProvider: AiProvider,
-    activeModel: String,
-    onToggle: (AgentRole) -> Unit
+    onToggleAgent: (AgentRole) -> Unit,
+    onSelectProvider: (CatalogProvider) -> Unit,
+    onRefreshCatalog: () -> Unit
 ) {
+    var query by remember { mutableStateOf("") }
+    var freeOnly by remember { mutableStateOf(false) }
+
+    val filtered = remember(providers, query, freeOnly) {
+        providers.filter { p ->
+            val matchesFree = !freeOnly || p.hasFreeModel
+            val matchesQuery = query.isBlank() ||
+                p.name.contains(query, ignoreCase = true) ||
+                p.id.contains(query, ignoreCase = true) ||
+                p.models.any { it.name.contains(query, ignoreCase = true) }
+            matchesFree && matchesQuery
+        }
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text("Active Brain: ${activeProvider.label}", fontWeight = FontWeight.SemiBold)
-                    Text("Model: $activeModel", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Parallel Agents", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(6.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(AgentRole.entries) { role ->
+                    FilterChip(
+                        selected = role in enabledAgents,
+                        onClick = { onToggleAgent(role) },
+                        label = { Text(role.title) }
+                    )
                 }
             }
         }
-        items(AgentRole.entries) { role ->
-            val enabled = role in enabledAgents
+
+        item {
+            HorizontalDivider()
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Providers (${providers.size})", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = onRefreshCatalog) {
+                    Text(if (loadingCatalog) "Loading..." else "Refresh")
+                }
+            }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search 350+ providers or models...") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = freeOnly,
+                    onClick = { freeOnly = !freeOnly },
+                    label = { Text("Free Models Only") }
+                )
+            }
+        }
+
+        items(filtered, key = { it.id }) { provider ->
+            val isCurrent = provider.id == activeProviderId
+            val hasKey = store.getApiKey(provider.id).isNotBlank()
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                border = BorderStroke(1.dp, if (isCurrent) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onToggle(role) }
-                        .padding(16.dp),
+                        .clickable { onSelectProvider(provider) }
+                        .padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(role.title, style = MaterialTheme.typography.titleMedium)
-                        Text(role.subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(provider.name, style = MaterialTheme.typography.titleMedium)
+                            if (provider.hasFreeModel) {
+                                Text("FREE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                            }
+                        }
+                        Text(
+                            if (isCurrent) "Active: $activeModelId" else "${provider.models.size} models · ${if (hasKey) "Key saved" else "Tap to configure"}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    Switch(checked = enabled, onCheckedChange = { onToggle(role) })
+                    Icon(Icons.Outlined.ChevronRight, contentDescription = null)
                 }
             }
         }
@@ -692,12 +789,73 @@ private fun AgentsTab(
 }
 
 @Composable
+private fun ProviderConfigDialog(
+    provider: CatalogProvider,
+    initialKey: String,
+    currentModelId: String,
+    onDismiss: () -> Unit,
+    onOpenDocs: () -> Unit,
+    onSave: (String, CatalogModel) -> Unit
+) {
+    var apiKey by remember { mutableStateOf(initialKey) }
+    var selectedModel by remember {
+        mutableStateOf(provider.models.firstOrNull { it.id == currentModelId } ?: provider.models.first())
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(provider.name) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("API Key (optional for Free Zen)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (provider.docUrl.isNotBlank()) {
+                    TextButton(onClick = onOpenDocs, contentPadding = PaddingValues(0.dp)) {
+                        Text("Get API Key / Docs ↗")
+                    }
+                }
+                Text("Select Model:", fontWeight = FontWeight.SemiBold)
+                LazyColumn(modifier = Modifier.heightIn(max = 220.dp)) {
+                    items(provider.models, key = { it.id }) { m ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedModel = m }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = selectedModel.id == m.id, onClick = { selectedModel = m })
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(m.name, style = MaterialTheme.typography.bodyMedium)
+                                if (m.isFree) {
+                                    Text("FREE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(apiKey, selectedModel) }) { Text("Use Model") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
 private fun SettingsTab(
     store: AppSettingsStore,
     themeMode: AppThemeMode,
     onThemeChange: (AppThemeMode) -> Unit,
-    activeProvider: AiProvider,
-    onProviderChange: (AiProvider) -> Unit,
     ttsEnabled: Boolean,
     onToggleTts: (Boolean) -> Unit,
     adbEnabled: Boolean,
@@ -712,14 +870,6 @@ private fun SettingsTab(
     ghRepos: List<String>,
     onOpenGitHub: () -> Unit
 ) {
-    var geminiKey by remember { mutableStateOf(store.geminiApiKey) }
-    var geminiModel by remember { mutableStateOf(store.geminiModel) }
-    var openRouterKey by remember { mutableStateOf(store.openRouterApiKey) }
-    var openRouterModel by remember { mutableStateOf(store.openRouterModel) }
-    var openCodeKey by remember { mutableStateOf(store.openCodeApiKey) }
-    var openCodeEndpoint by remember { mutableStateOf(store.openCodeEndpoint) }
-    var openCodeModel by remember { mutableStateOf(store.openCodeModel) }
-    var openClawUrl by remember { mutableStateOf(store.openClawUrl) }
     var workspacePath by remember { mutableStateOf(store.workspacePath) }
     var savedBanner by remember { mutableStateOf(false) }
 
@@ -742,93 +892,14 @@ private fun SettingsTab(
         }
 
         item {
-            Text("AI & API Keys", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(AiProvider.entries) { p ->
-                    FilterChip(
-                        selected = activeProvider == p,
-                        onClick = { onProviderChange(p) },
-                        label = { Text(p.label) }
-                    )
-                }
-            }
+            Text("Workspace", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    when (activeProvider) {
-                        AiProvider.GEMINI -> {
-                            OutlinedTextField(
-                                value = geminiKey,
-                                onValueChange = { geminiKey = it; savedBanner = false },
-                                label = { Text("Gemini API Key") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = geminiModel,
-                                onValueChange = { geminiModel = it; savedBanner = false },
-                                label = { Text("Gemini Model") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        AiProvider.OPENROUTER -> {
-                            OutlinedTextField(
-                                value = openRouterKey,
-                                onValueChange = { openRouterKey = it; savedBanner = false },
-                                label = { Text("OpenRouter API Key") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = openRouterModel,
-                                onValueChange = { openRouterModel = it; savedBanner = false },
-                                label = { Text("OpenRouter Model") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        AiProvider.OPENCODE -> {
-                            OutlinedTextField(
-                                value = openCodeKey,
-                                onValueChange = { openCodeKey = it; savedBanner = false },
-                                label = { Text("OpenCode / Custom API Key") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = openCodeEndpoint,
-                                onValueChange = { openCodeEndpoint = it; savedBanner = false },
-                                label = { Text("Endpoint URL") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = openCodeModel,
-                                onValueChange = { openCodeModel = it; savedBanner = false },
-                                label = { Text("Model ID") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        AiProvider.OPENCLAW -> {
-                            OutlinedTextField(
-                                value = openClawUrl,
-                                onValueChange = { openClawUrl = it; savedBanner = false },
-                                label = { Text("OpenClaw Gateway URL") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = workspacePath,
                         onValueChange = { workspacePath = it; savedBanner = false },
@@ -838,20 +909,12 @@ private fun SettingsTab(
                     )
                     Button(
                         onClick = {
-                            store.geminiApiKey = geminiKey
-                            store.geminiModel = geminiModel
-                            store.openRouterApiKey = openRouterKey
-                            store.openRouterModel = openRouterModel
-                            store.openCodeApiKey = openCodeKey
-                            store.openCodeEndpoint = openCodeEndpoint
-                            store.openCodeModel = openCodeModel
-                            store.openClawUrl = openClawUrl
                             store.workspacePath = workspacePath
                             savedBanner = true
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (savedBanner) "Saved ✓" else "Save API Settings")
+                        Text(if (savedBanner) "Saved ✓" else "Save Workspace")
                     }
                 }
             }
