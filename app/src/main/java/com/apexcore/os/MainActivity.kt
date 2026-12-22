@@ -349,7 +349,7 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                             runningJob = null
                             swarmMode = SwarmMode.UNIFIED
                         },
-                        enabledAgents = enabledAgents,
+                        enabledAgentsCount = enabledAgents.size,
                         feed = feed,
                         pendingRiskReason = pendingRiskReason,
                         showRiskCard = pendingRiskPrompt != null,
@@ -359,15 +359,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                             if (p != null) executePrompt(p, bypassRisk = true)
                         },
                         onDenyRisk = { pendingRiskPrompt = null },
-                        onToggleAgent = { role ->
-                            val next = if (role in enabledAgents && enabledAgents.size > 1) {
-                                enabledAgents - role
-                            } else {
-                                enabledAgents + role
-                            }
-                            enabledAgents = next
-                            store.enabledAgents = next
-                        },
                         inputText = inputText,
                         onInputChange = { inputText = it },
                         isListening = isListening,
@@ -480,13 +471,12 @@ private fun ColumnScope.HomeTab(
     swarmMode: SwarmMode,
     isRunning: Boolean,
     onStop: () -> Unit,
-    enabledAgents: Set<AgentRole>,
+    enabledAgentsCount: Int,
     feed: List<FeedEntry>,
     pendingRiskReason: String,
     showRiskCard: Boolean,
     onApproveRisk: () -> Unit,
     onDenyRisk: () -> Unit,
-    onToggleAgent: (AgentRole) -> Unit,
     inputText: String,
     onInputChange: (String) -> Unit,
     isListening: Boolean,
@@ -502,35 +492,24 @@ private fun ColumnScope.HomeTab(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AnimatedContent(targetState = swarmMode, label = "swarm_mode") { mode ->
-                    val headline = when (mode) {
-                        SwarmMode.UNIFIED -> "Unified Agent Ready"
-                        SwarmMode.MORPHED -> "Morphed to Specialist"
-                        SwarmMode.SPLIT_PARALLEL -> "Split into ${enabledAgents.size} Parallel Agents"
-                    }
-                    Text(headline, style = MaterialTheme.typography.titleMedium)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AnimatedContent(targetState = swarmMode, label = "swarm_mode") { mode ->
+                val headline = when (mode) {
+                    SwarmMode.UNIFIED -> "Unified Agent Ready"
+                    SwarmMode.MORPHED -> "Morphed to Specialist"
+                    SwarmMode.SPLIT_PARALLEL -> "Split into $enabledAgentsCount Parallel Agents"
                 }
-                if (isRunning) {
-                    TextButton(onClick = onStop) {
-                        Text("Stop", color = MaterialTheme.colorScheme.error)
-                    }
-                }
+                Text(headline, style = MaterialTheme.typography.titleMedium)
             }
-            Spacer(Modifier.height(8.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(AgentRole.entries) { role ->
-                    val active = role in enabledAgents
-                    FilterChip(
-                        selected = active,
-                        onClick = { onToggleAgent(role) },
-                        label = { Text(role.title) }
-                    )
+            if (isRunning) {
+                TextButton(onClick = onStop) {
+                    Text("Stop", color = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -923,9 +902,6 @@ private fun SettingsTab(
     ghRepos: List<String>,
     onOpenGitHub: () -> Unit
 ) {
-    var workspacePath by remember { mutableStateOf(store.workspacePath) }
-    var savedBanner by remember { mutableStateOf(false) }
-
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -940,35 +916,6 @@ private fun SettingsTab(
                         onClick = { onThemeChange(mode) },
                         label = { Text(mode.label) }
                     )
-                }
-            }
-        }
-
-        item {
-            Text("Workspace", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = workspacePath,
-                        onValueChange = { workspacePath = it; savedBanner = false },
-                        label = { Text("File Workspace Folder") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            store.workspacePath = workspacePath
-                            savedBanner = true
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(if (savedBanner) "Saved ✓" else "Save Workspace")
-                    }
                 }
             }
         }

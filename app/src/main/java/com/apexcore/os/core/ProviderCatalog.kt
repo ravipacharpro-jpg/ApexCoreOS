@@ -106,10 +106,10 @@ object ProviderCatalog {
             apiBase = "http://127.0.0.1:18789/v1",
             npmSdk = "@ai-sdk/openai-compatible",
             docUrl = "https://docs.openclaw.ai",
-            noKeyRequired = true,
-            keyHint = "Optional local gateway token",
+            noKeyRequired = false,
+            keyHint = "Requires local OpenClaw on port 18789",
             models = listOf(
-                CatalogModel("openclaw", "OpenClaw Default", isFreeTier = true, contextLimit = 128000)
+                CatalogModel("openclaw", "OpenClaw Default", isFreeTier = false, contextLimit = 128000)
             )
         )
     )

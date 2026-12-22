@@ -127,10 +127,21 @@ class AgentOrchestrator {
 
         // Multi-step autonomous loop (up to 5 steps)
         for (step in 1..5) {
-            val aiResult = LiveBrainClient.ask(store, systemPrompt, turns)
+            var aiResult = LiveBrainClient.ask(store, systemPrompt, turns)
+            // Automatic fallback to Built-in Free if OpenCode public quota hits 429/unavailable
+            if (aiResult.isFailure && store.activeProviderId == "opencode" && store.getApiKey("opencode").isBlank()) {
+                aiResult = LiveBrainClient.askDirect(
+                    providerId = "builtin_free",
+                    apiBase = "https://text.pollinations.ai/openai",
+                    apiKey = "",
+                    modelId = "openai",
+                    systemPrompt = systemPrompt,
+                    turns = turns
+                )
+            }
             val rawReply = aiResult.getOrElse { err ->
                 val updated = initialWorkers.map {
-                    if (it.role == AgentRole.ANTIGRAVITY || it.role == AgentRole.OPENCODE) {
+                    if (it.role == AgentRole.ANTIGRAVITY) {
                         it.copy(status = "Error", summary = err.message ?: "API failed")
                     } else it
                 }
