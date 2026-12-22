@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Apex Core OS</string>
+    <string name="accessibility_description">Lets Apex Core OS read screen labels and perform taps, typing, and scrolling on your command.</string>
+</resources>
