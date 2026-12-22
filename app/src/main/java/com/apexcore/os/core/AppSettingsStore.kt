@@ -42,7 +42,7 @@ class AppSettingsStore(context: Context) {
         set(value) { prefs.edit().putString("active_api_base", value.trim()).apply() }
 
     var activeModelId: String
-        get() = prefs.getString("active_model_id", "openai") ?: "openai"
+        get() = prefs.getString("active_model_id", "openai-fast") ?: "openai-fast"
         set(value) { prefs.edit().putString("active_model_id", value.trim()).apply() }
 
     var enabledAgents: Set<AgentRole>

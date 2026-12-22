@@ -295,20 +295,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    },
-                    actions = {
-                        AssistChip(
-                            onClick = { showGitHubDialog = true },
-                            label = { Text(if (ghSession.connected) ghSession.username else "GitHub") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (ghSession.connected) Icons.Outlined.CheckCircle else Icons.Outlined.Link,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        )
-                        Spacer(Modifier.width(8.dp))
                     }
                 )
             },

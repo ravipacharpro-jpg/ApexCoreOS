@@ -42,8 +42,8 @@ object ProviderCatalog {
             noKeyRequired = true,
             keyHint = "",
             models = listOf(
-                CatalogModel("openai", "GPT-6 Luna Fast (No Key)", isFreeTier = true, contextLimit = 128000),
-                CatalogModel("openai-fast", "GPT-6 Luna Instant (No Key)", isFreeTier = true, contextLimit = 128000)
+                CatalogModel("openai-fast", "GPT-6 Luna Instant (No Key)", isFreeTier = true, contextLimit = 128000),
+                CatalogModel("openai", "GPT-6 Luna Fast (No Key)", isFreeTier = true, contextLimit = 128000)
             )
         ),
         CatalogProvider(
@@ -166,21 +166,21 @@ object ProviderCatalog {
                         parsed.add(
                             CatalogProvider(
                                 id = id,
-                                name = name,
+                                name = if (id == "opencode") "OpenCode Zen (164 Models)" else name,
                                 apiBase = apiBase,
                                 npmSdk = npm,
                                 docUrl = doc,
-                                noKeyRequired = false,
-                                keyHint = "Paste $name API Key",
+                                noKeyRequired = (id == "opencode"),
+                                keyHint = if (id == "opencode") "sk-... (optional for free models)" else "Paste $name API Key",
                                 models = models
                             )
                         )
                     }
                 }
-                val builtInIds = builtInProviders.map { it.id }.toSet()
-                val merged = builtInProviders + parsed
-                    .filter { it.id !in builtInIds }
-                    .sortedWith(compareByDescending<CatalogProvider> { it.hasFreeTier }.thenBy { it.name })
+                val parsedIds = parsed.map { it.id }.toSet()
+                val merged = listOf(builtInProviders.first()) +
+                    parsed.sortedWith(compareByDescending<CatalogProvider> { it.noKeyRequired }.thenByDescending { it.hasFreeTier }.thenBy { it.name }) +
+                    builtInProviders.drop(1).filter { it.id !in parsedIds }
                 cachedProviders = merged
                 merged
             }
