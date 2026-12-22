@@ -47,7 +47,6 @@ import androidx.core.view.WindowCompat
 import com.apexcore.os.auth.DeviceCodeState
 import com.apexcore.os.auth.GitHubAuthManager
 import com.apexcore.os.core.*
-import com.apexcore.os.phone.AdbBridge
 import com.apexcore.os.phone.ApexAccessibilityService
 import com.apexcore.os.phone.FileWorkspaceManager
 import com.apexcore.os.ui.theme.ApexCoreTheme
@@ -64,6 +63,12 @@ data class FeedEntry(
     val reply: String? = null,
     val actionLogs: List<String> = emptyList()
 )
+
+enum class ProviderFilter(val label: String) {
+    NO_KEY_FREE("No-Key Free"),
+    FREE_TIER_KEY("Free Tier (Key Needed)"),
+    ALL("All (350+)")
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var authManager: GitHubAuthManager
@@ -92,7 +97,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
     var activeProviderName by remember { mutableStateOf(store.activeProviderName) }
     var activeModelId by remember { mutableStateOf(store.activeModelId) }
     var enabledAgents by remember { mutableStateOf(store.enabledAgents) }
-    var adbEnabled by remember { mutableStateOf(store.adbEnabled) }
     var ttsEnabled by remember { mutableStateOf(store.ttsEnabled) }
 
     var providers by remember { mutableStateOf(ProviderCatalog.builtInProviders) }
@@ -106,7 +110,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
 
     var pendingRiskPrompt by remember { mutableStateOf<String?>(null) }
     var pendingRiskReason by remember { mutableStateOf("") }
-    var adbAvailable by remember { mutableStateOf(false) }
     var hasStorage by remember { mutableStateOf(FileWorkspaceManager.hasStorageAccess(context)) }
     var a11yConnected by remember { mutableStateOf(ApexAccessibilityService.isConnected()) }
 
@@ -130,7 +133,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
     }
 
     LaunchedEffect(Unit) {
-        adbAvailable = AdbBridge.checkAvailability()
         if (ghSession.connected) {
             ghRepos = authManager.fetchRepos().getOrDefault(emptyList())
         }
@@ -412,12 +414,6 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                             ttsEnabled = it
                             store.ttsEnabled = it
                         },
-                        adbEnabled = adbEnabled,
-                        adbAvailable = adbAvailable,
-                        onToggleAdb = {
-                            adbEnabled = it
-                            store.adbEnabled = it
-                        },
                         hasStorage = hasStorage,
                         onOpenStorage = {
                             context.startActivity(FileWorkspaceManager.buildManageStorageIntent(context))
@@ -581,7 +577,7 @@ private fun ColumnScope.HomeTab(
                         Text("Ready when you are", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "OpenCode Zen free models are ready by default, or pick from 350+ providers in the Providers tab. You can also test fast commands like 'open Chrome' or 'scroll down'.",
+                            "Built-in Free (No API Key) is active by default. You can also add free keys for Gemini, OpenRouter, or Groq in Providers.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -690,16 +686,20 @@ private fun ProvidersAndAgentsTab(
     onRefreshCatalog: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    var freeOnly by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf(ProviderFilter.NO_KEY_FREE) }
 
-    val filtered = remember(providers, query, freeOnly) {
+    val filtered = remember(providers, query, filter) {
         providers.filter { p ->
-            val matchesFree = !freeOnly || p.hasFreeModel
+            val matchesFilter = when (filter) {
+                ProviderFilter.NO_KEY_FREE -> p.noKeyRequired
+                ProviderFilter.FREE_TIER_KEY -> p.hasFreeTier && !p.noKeyRequired
+                ProviderFilter.ALL -> true
+            }
             val matchesQuery = query.isBlank() ||
                 p.name.contains(query, ignoreCase = true) ||
                 p.id.contains(query, ignoreCase = true) ||
                 p.models.any { it.name.contains(query, ignoreCase = true) }
-            matchesFree && matchesQuery
+            matchesFilter && matchesQuery
         }
     }
 
@@ -743,18 +743,25 @@ private fun ProvidersAndAgentsTab(
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = freeOnly,
-                    onClick = { freeOnly = !freeOnly },
-                    label = { Text("Free Models Only") }
-                )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ProviderFilter.entries) { f ->
+                    FilterChip(
+                        selected = filter == f,
+                        onClick = { filter = f },
+                        label = { Text(f.label) }
+                    )
+                }
             }
         }
 
         items(filtered, key = { it.id }) { provider ->
             val isCurrent = provider.id == activeProviderId
             val hasKey = store.getApiKey(provider.id).isNotBlank()
+            val badge = when {
+                provider.noKeyRequired -> "NO-KEY FREE"
+                provider.hasFreeTier -> "FREE TIER (KEY)"
+                else -> "KEY REQUIRED"
+            }
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -770,13 +777,13 @@ private fun ProvidersAndAgentsTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(provider.name, style = MaterialTheme.typography.titleMedium)
-                            if (provider.hasFreeModel) {
-                                Text("FREE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
-                            }
+                            Text(provider.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f, fill = false))
+                            Text(badge, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                         }
                         Text(
-                            if (isCurrent) "Active: $activeModelId" else "${provider.models.size} models · ${if (hasKey) "Key saved" else "Tap to configure"}",
+                            if (isCurrent) "Active: $activeModelId"
+                            else if (provider.noKeyRequired) "${provider.models.size} ready-to-use models"
+                            else "${provider.models.size} models · ${if (hasKey) "Key saved ✓" else "Tap to add API key"}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -797,44 +804,93 @@ private fun ProviderConfigDialog(
     onOpenDocs: () -> Unit,
     onSave: (String, CatalogModel) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var apiKey by remember { mutableStateOf(initialKey) }
+    var showOptionalKey by remember { mutableStateOf(!provider.noKeyRequired || initialKey.isNotBlank()) }
     var selectedModel by remember {
         mutableStateOf(provider.models.firstOrNull { it.id == currentModelId } ?: provider.models.first())
     }
+    var testStatus by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(provider.name) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("API Key (optional for Free Zen)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (provider.docUrl.isNotBlank()) {
-                    TextButton(onClick = onOpenDocs, contentPadding = PaddingValues(0.dp)) {
-                        Text("Get API Key / Docs ↗")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (provider.noKeyRequired && !showOptionalKey) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Built-in Free · No API Key Needed", fontWeight = FontWeight.SemiBold)
+                            Text("Ready to use right away.", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    TextButton(onClick = { showOptionalKey = true }, contentPadding = PaddingValues(0.dp)) {
+                        Text("Add Optional Custom Key")
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it; testStatus = "" },
+                        label = { Text(if (provider.keyHint.isNotBlank()) "API Key (${provider.keyHint})" else "API Key") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (provider.docUrl.isNotBlank()) {
+                            TextButton(onClick = onOpenDocs, contentPadding = PaddingValues(0.dp)) {
+                                Text("Get Free Key ↗")
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                testing = true
+                                testStatus = "Testing..."
+                                scope.launch {
+                                    LiveBrainClient.testConnection(provider, apiKey, selectedModel.id).fold(
+                                        onSuccess = { testing = false; testStatus = "Connected ✓" },
+                                        onFailure = { e -> testing = false; testStatus = e.message ?: "Failed" }
+                                    )
+                                }
+                            },
+                            enabled = !testing,
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text("Test Key")
+                        }
                     }
                 }
+
+                if (testStatus.isNotBlank()) {
+                    Text(testStatus, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                }
+
                 Text("Select Model:", fontWeight = FontWeight.SemiBold)
-                LazyColumn(modifier = Modifier.heightIn(max = 220.dp)) {
+                LazyColumn(modifier = Modifier.heightIn(max = 200.dp)) {
                     items(provider.models, key = { it.id }) { m ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { selectedModel = m }
-                                .padding(vertical = 6.dp),
+                                .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(selected = selectedModel.id == m.id, onClick = { selectedModel = m })
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(m.name, style = MaterialTheme.typography.bodyMedium)
-                                if (m.isFree) {
-                                    Text("FREE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                                if (m.isFreeTier) {
+                                    Text(
+                                        if (provider.noKeyRequired) "NO-KEY FREE" else "FREE TIER",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
                                 }
                             }
                         }
@@ -858,9 +914,6 @@ private fun SettingsTab(
     onThemeChange: (AppThemeMode) -> Unit,
     ttsEnabled: Boolean,
     onToggleTts: (Boolean) -> Unit,
-    adbEnabled: Boolean,
-    adbAvailable: Boolean,
-    onToggleAdb: (Boolean) -> Unit,
     hasStorage: Boolean,
     onOpenStorage: () -> Unit,
     a11yConnected: Boolean,
@@ -996,22 +1049,6 @@ private fun SettingsTab(
                             Text("Speak answers aloud", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = ttsEnabled, onCheckedChange = onToggleTts)
-                    }
-                    HorizontalDivider()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("ADB Bridge", fontWeight = FontWeight.SemiBold)
-                            Text(
-                                if (adbAvailable) "ADB detected" else "Optional wireless/USB debug",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(checked = adbEnabled, onCheckedChange = onToggleAdb)
                     }
                 }
             }

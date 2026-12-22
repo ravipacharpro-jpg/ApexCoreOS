@@ -10,7 +10,7 @@ import java.net.URL
 data class ChatTurn(val role: String, val text: String)
 
 /**
- * Universal HTTP client supporting Gemini, OpenCode Zen (free + key),
+ * Universal HTTP client supporting Built-in Free (no key), Gemini, OpenCode Zen,
  * OpenRouter, Groq, OpenClaw, and 350+ models.dev OpenAI-compatible providers.
  */
 object LiveBrainClient {
@@ -19,20 +19,45 @@ object LiveBrainClient {
         store: AppSettingsStore,
         systemPrompt: String,
         turns: List<ChatTurn>
+    ): Result<String> = askDirect(
+        providerId = store.activeProviderId,
+        apiBase = store.activeApiBase,
+        apiKey = store.getApiKey(store.activeProviderId),
+        modelId = store.activeModelId,
+        systemPrompt = systemPrompt,
+        turns = turns
+    )
+
+    suspend fun testConnection(
+        provider: CatalogProvider,
+        apiKey: String,
+        modelId: String
+    ): Result<String> = askDirect(
+        providerId = provider.id,
+        apiBase = provider.apiBase,
+        apiKey = apiKey,
+        modelId = modelId,
+        systemPrompt = "Reply with only: OK",
+        turns = listOf(ChatTurn("user", "ok"))
+    )
+
+    suspend fun askDirect(
+        providerId: String,
+        apiBase: String,
+        apiKey: String,
+        modelId: String,
+        systemPrompt: String,
+        turns: List<ChatTurn>
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val providerId = store.activeProviderId
-            val apiKey = store.getApiKey(providerId)
-            val modelId = store.activeModelId
-            val apiBase = store.activeApiBase.trimEnd('/')
-
+            val cleanBase = apiBase.trimEnd('/')
             when (providerId) {
                 "google" -> callGemini(apiKey, modelId, systemPrompt, turns)
                 else -> {
-                    val endpoint = if (apiBase.endsWith("/chat/completions")) {
-                        apiBase
-                    } else {
-                        "${apiBase.ifBlank { "https://api.openai.com/v1" }}/chat/completions"
+                    val endpoint = when {
+                        cleanBase.endsWith("/openai") -> cleanBase
+                        cleanBase.endsWith("/chat/completions") -> cleanBase
+                        else -> "${cleanBase.ifBlank { "https://api.openai.com/v1" }}/chat/completions"
                     }
                     callOpenAiCompatible(
                         providerId = providerId,
@@ -53,7 +78,7 @@ object LiveBrainClient {
         systemPrompt: String,
         turns: List<ChatTurn>
     ): String {
-        if (apiKey.isBlank()) error("Add your Google Gemini API Key in Settings → Providers & Models.")
+        if (apiKey.isBlank()) error("Paste your Google Gemini API Key (AIza...) first.")
         val cleanModel = model.ifBlank { "gemini-2.5-flash" }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
         val contents = JSONArray()
@@ -98,12 +123,13 @@ object LiveBrainClient {
         systemPrompt: String,
         turns: List<ChatTurn>
     ): String {
-        val allowsNoKey = providerId == "opencode" ||
+        val allowsNoKey = providerId == "builtin_free" ||
+            providerId == "opencode" ||
             providerId == "openclaw" ||
             endpoint.startsWith("http://127.0.0.1") ||
             endpoint.startsWith("http://localhost")
         if (apiKey.isBlank() && !allowsNoKey) {
-            error("Add your API Key for $providerId in Settings → Providers & Models.")
+            error("API Key required for $providerId.")
         }
 
         val messages = JSONArray().put(
@@ -131,7 +157,7 @@ object LiveBrainClient {
         if (code !in 200..299) {
             val msg = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }
                 .getOrDefault("Provider HTTP $code")
-            error("$msg (Check API key or choose another free model in Settings)")
+            error(msg)
         }
         val json = JSONObject(raw)
         val choices = json.optJSONArray("choices") ?: error("No choices returned by provider.")

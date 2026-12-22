@@ -29,19 +29,20 @@ class AppSettingsStore(context: Context) {
         set(value) { prefs.edit().putString("theme_mode", value.name).apply() }
 
     var activeProviderId: String
-        get() = prefs.getString("active_provider_id", "opencode") ?: "opencode"
+        get() = prefs.getString("active_provider_id", "builtin_free") ?: "builtin_free"
         set(value) { prefs.edit().putString("active_provider_id", value).apply() }
 
     var activeProviderName: String
-        get() = prefs.getString("active_provider_name", "OpenCode Zen (Default Free)") ?: "OpenCode Zen (Default Free)"
+        get() = prefs.getString("active_provider_name", "Built-in Free (No API Key)") ?: "Built-in Free (No API Key)"
         set(value) { prefs.edit().putString("active_provider_name", value).apply() }
 
     var activeApiBase: String
-        get() = prefs.getString("active_api_base", "https://opencode.ai/zen/v1") ?: "https://opencode.ai/zen/v1"
+        get() = prefs.getString("active_api_base", "https://text.pollinations.ai/openai")
+            ?: "https://text.pollinations.ai/openai"
         set(value) { prefs.edit().putString("active_api_base", value.trim()).apply() }
 
     var activeModelId: String
-        get() = prefs.getString("active_model_id", "big-pickle") ?: "big-pickle"
+        get() = prefs.getString("active_model_id", "openai") ?: "openai"
         set(value) { prefs.edit().putString("active_model_id", value.trim()).apply() }
 
     var enabledAgents: Set<AgentRole>
@@ -53,10 +54,6 @@ class AppSettingsStore(context: Context) {
         set(value) {
             prefs.edit().putStringSet("enabled_agents", value.map { it.name }.toSet()).apply()
         }
-
-    var adbEnabled: Boolean
-        get() = prefs.getBoolean("adb_enabled", false)
-        set(value) { prefs.edit().putBoolean("adb_enabled", value).apply() }
 
     var ttsEnabled: Boolean
         get() = prefs.getBoolean("tts_enabled", true)

@@ -9,7 +9,7 @@ import java.net.URL
 data class CatalogModel(
     val id: String,
     val name: String,
-    val isFree: Boolean,
+    val isFreeTier: Boolean,
     val contextLimit: Int
 )
 
@@ -19,62 +19,85 @@ data class CatalogProvider(
     val apiBase: String,
     val npmSdk: String,
     val docUrl: String,
+    val noKeyRequired: Boolean,
+    val keyHint: String,
     val models: List<CatalogModel>
 ) {
-    val hasFreeModel: Boolean get() = models.any { it.isFree }
+    val hasFreeTier: Boolean get() = noKeyRequired || models.any { it.isFreeTier }
 }
 
 /**
- * Loads the live OpenCode / models.dev provider directory (350+ providers)
- * with built-in defaults for OpenCode Zen, Gemini, OpenRouter, Groq, and OpenClaw.
+ * Separates true Built-in Free (No-Key) providers from Free-Tier (API Key Required)
+ * and the 350+ models.dev provider directory.
  */
 object ProviderCatalog {
 
     val builtInProviders: List<CatalogProvider> = listOf(
         CatalogProvider(
+            id = "builtin_free",
+            name = "Built-in Free (No API Key)",
+            apiBase = "https://text.pollinations.ai/openai",
+            npmSdk = "@ai-sdk/openai-compatible",
+            docUrl = "",
+            noKeyRequired = true,
+            keyHint = "",
+            models = listOf(
+                CatalogModel("openai", "GPT-6 Luna Fast (No Key)", isFreeTier = true, contextLimit = 128000),
+                CatalogModel("openai-fast", "GPT-6 Luna Instant (No Key)", isFreeTier = true, contextLimit = 128000)
+            )
+        ),
+        CatalogProvider(
             id = "opencode",
-            name = "OpenCode Zen (Default Free)",
+            name = "OpenCode Zen (Public Quota / Key)",
             apiBase = "https://opencode.ai/zen/v1",
             npmSdk = "@ai-sdk/openai-compatible",
             docUrl = "https://opencode.ai/docs/zen/",
+            noKeyRequired = true,
+            keyHint = "sk-... (optional if public quota available)",
             models = listOf(
-                CatalogModel("big-pickle", "Big Pickle (Free)", isFree = true, contextLimit = 200000),
-                CatalogModel("gpt-5-nano", "GPT-5 Nano (Free)", isFree = true, contextLimit = 128000),
-                CatalogModel("grok-code", "Grok Code Fast (Free)", isFree = true, contextLimit = 128000)
+                CatalogModel("big-pickle", "Big Pickle (Public Quota)", isFreeTier = true, contextLimit = 200000),
+                CatalogModel("gpt-5-nano", "GPT-5 Nano", isFreeTier = true, contextLimit = 128000),
+                CatalogModel("grok-code", "Grok Code Fast", isFreeTier = true, contextLimit = 128000)
             )
         ),
         CatalogProvider(
             id = "google",
-            name = "Google Gemini",
+            name = "Google Gemini (Free Key)",
             apiBase = "https://generativelanguage.googleapis.com/v1beta",
             npmSdk = "@ai-sdk/google",
             docUrl = "https://aistudio.google.com/apikey",
+            noKeyRequired = false,
+            keyHint = "AIza...",
             models = listOf(
-                CatalogModel("gemini-2.5-flash", "Gemini 2.5 Flash (Free Tier)", isFree = true, contextLimit = 1048576),
-                CatalogModel("gemini-2.5-pro", "Gemini 2.5 Pro", isFree = false, contextLimit = 1048576)
+                CatalogModel("gemini-2.5-flash", "Gemini 2.5 Flash (Free Tier)", isFreeTier = true, contextLimit = 1048576),
+                CatalogModel("gemini-2.5-pro", "Gemini 2.5 Pro", isFreeTier = false, contextLimit = 1048576)
             )
         ),
         CatalogProvider(
             id = "openrouter",
-            name = "OpenRouter",
+            name = "OpenRouter (Free Key)",
             apiBase = "https://openrouter.ai/api/v1",
             npmSdk = "@openrouter/ai-sdk-provider",
             docUrl = "https://openrouter.ai/keys",
+            noKeyRequired = false,
+            keyHint = "sk-or-v1-...",
             models = listOf(
-                CatalogModel("google/gemini-2.0-flash-exp:free", "Gemini 2.0 Flash :free", isFree = true, contextLimit = 1048576),
-                CatalogModel("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B :free", isFree = true, contextLimit = 131072),
-                CatalogModel("qwen/qwen-2.5-coder-32b-instruct:free", "Qwen 2.5 Coder 32B :free", isFree = true, contextLimit = 32768)
+                CatalogModel("google/gemini-2.0-flash-exp:free", "Gemini 2.0 Flash :free", isFreeTier = true, contextLimit = 1048576),
+                CatalogModel("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B :free", isFreeTier = true, contextLimit = 131072),
+                CatalogModel("qwen/qwen-2.5-coder-32b-instruct:free", "Qwen 2.5 Coder 32B :free", isFreeTier = true, contextLimit = 32768)
             )
         ),
         CatalogProvider(
             id = "groq",
-            name = "Groq",
+            name = "Groq (Free Key)",
             apiBase = "https://api.groq.com/openai/v1",
             npmSdk = "@ai-sdk/groq",
             docUrl = "https://console.groq.com/keys",
+            noKeyRequired = false,
+            keyHint = "gsk_...",
             models = listOf(
-                CatalogModel("llama-3.3-70b-versatile", "Llama 3.3 70B (Free Tier)", isFree = true, contextLimit = 128000),
-                CatalogModel("llama-3.1-8b-instant", "Llama 3.1 8B Instant (Free Tier)", isFree = true, contextLimit = 128000)
+                CatalogModel("llama-3.3-70b-versatile", "Llama 3.3 70B (Free Tier)", isFreeTier = true, contextLimit = 128000),
+                CatalogModel("llama-3.1-8b-instant", "Llama 3.1 8B Instant (Free Tier)", isFreeTier = true, contextLimit = 128000)
             )
         ),
         CatalogProvider(
@@ -83,8 +106,10 @@ object ProviderCatalog {
             apiBase = "http://127.0.0.1:18789/v1",
             npmSdk = "@ai-sdk/openai-compatible",
             docUrl = "https://docs.openclaw.ai",
+            noKeyRequired = true,
+            keyHint = "Optional local gateway token",
             models = listOf(
-                CatalogModel("openclaw", "OpenClaw Default", isFree = true, contextLimit = 128000)
+                CatalogModel("openclaw", "OpenClaw Default", isFreeTier = true, contextLimit = 128000)
             )
         )
     )
@@ -124,28 +149,38 @@ object ProviderCatalog {
                         val mObj = modelsObj.optJSONObject(mKey) ?: continue
                         val costObj = mObj.optJSONObject("cost")
                         val inputCost = costObj?.optDouble("input", -1.0) ?: -1.0
-                        val isFree = inputCost == 0.0 || mKey.endsWith(":free")
+                        val isFreeTier = inputCost == 0.0 || mKey.endsWith(":free")
                         val limitObj = mObj.optJSONObject("limit")
                         val ctx = limitObj?.optInt("context", 0) ?: 0
                         models.add(
                             CatalogModel(
                                 id = mObj.optString("id", mKey),
                                 name = mObj.optString("name", mKey),
-                                isFree = isFree,
+                                isFreeTier = isFreeTier,
                                 contextLimit = ctx
                             )
                         )
                     }
                     if (models.isNotEmpty()) {
-                        models.sortByDescending { it.isFree }
-                        parsed.add(CatalogProvider(id, name, apiBase, npm, doc, models))
+                        models.sortByDescending { it.isFreeTier }
+                        parsed.add(
+                            CatalogProvider(
+                                id = id,
+                                name = name,
+                                apiBase = apiBase,
+                                npmSdk = npm,
+                                docUrl = doc,
+                                noKeyRequired = false,
+                                keyHint = "Paste $name API Key",
+                                models = models
+                            )
+                        )
                     }
                 }
-                // Merge built-ins at top, followed by all models.dev providers sorted cleanly
                 val builtInIds = builtInProviders.map { it.id }.toSet()
                 val merged = builtInProviders + parsed
                     .filter { it.id !in builtInIds }
-                    .sortedWith(compareByDescending<CatalogProvider> { it.hasFreeModel }.thenBy { it.name })
+                    .sortedWith(compareByDescending<CatalogProvider> { it.hasFreeTier }.thenBy { it.name })
                 cachedProviders = merged
                 merged
             }
