@@ -4,12 +4,21 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.Rect
+import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
+data class IndexedUiNode(
+    val id: Int,
+    val label: String,
+    val editable: Boolean,
+    val bounds: Rect
+)
+
 /**
  * SkySurf & OpenPhoneUse inspired AccessibilityService:
- * reads interactive screen elements as compact text and executes taps/scrolls/global actions.
+ * reads interactive screen elements, caches bounds, and executes tap, type, scroll, and app launch.
  */
 class ApexAccessibilityService : AccessibilityService() {
 
@@ -21,42 +30,118 @@ class ApexAccessibilityService : AccessibilityService() {
         fun isConnected(): Boolean = instance != null
     }
 
+    @Volatile
+    private var lastNodes: List<IndexedUiNode> = emptyList()
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Screen state updates on demand when agents query readScreenSummary()
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
-    override fun onInterrupt() {
-        // No-op
-    }
+    override fun onInterrupt() {}
 
     override fun onDestroy() {
         if (instance === this) instance = null
         super.onDestroy()
     }
 
-    fun readScreenSummary(maxItems: Int = 25): List<String> {
+    fun readScreenSummary(maxItems: Int = 30): List<String> {
         val root = rootInActiveWindow ?: return emptyList()
-        val items = mutableListOf<String>()
-        collectNodes(root, items, maxItems)
-        return items
+        val collected = mutableListOf<IndexedUiNode>()
+        collectNodes(root, collected, maxItems)
+        lastNodes = collected
+        return collected.map { node ->
+            val kind = if (node.editable) "field" else "btn"
+            "[${node.id}] $kind: ${node.label}"
+        }
     }
 
-    private fun collectNodes(node: AccessibilityNodeInfo?, out: MutableList<String>, maxItems: Int) {
+    private fun collectNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<IndexedUiNode>,
+        maxItems: Int
+    ) {
         if (node == null || out.size >= maxItems) return
         val label = (node.text ?: node.contentDescription)?.toString()?.trim().orEmpty()
         if (label.isNotEmpty() && !node.isPassword && (node.isClickable || node.isEditable)) {
-            val kind = if (node.isEditable) "field" else "btn"
-            out.add("[${out.size + 1}] $kind: $label")
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                out.add(
+                    IndexedUiNode(
+                        id = out.size + 1,
+                        label = label,
+                        editable = node.isEditable,
+                        bounds = rect
+                    )
+                )
+            }
         }
         for (i in 0 until node.childCount) {
             if (out.size >= maxItems) break
             collectNodes(node.getChild(i), out, maxItems)
         }
+    }
+
+    fun tapByIndex(index: Int): Boolean {
+        val target = lastNodes.firstOrNull { it.id == index } ?: return false
+        return tapPoint(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+    }
+
+    fun tapByLabel(query: String): Boolean {
+        if (lastNodes.isEmpty()) readScreenSummary()
+        val target = lastNodes.firstOrNull {
+            it.label.contains(query, ignoreCase = true)
+        } ?: return false
+        return tapPoint(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+    }
+
+    fun tapPoint(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun typeText(indexOrNull: Int?, text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val targetNode = if (indexOrNull != null) {
+            val cached = lastNodes.firstOrNull { it.id == indexOrNull }
+            if (cached != null) findEditableNear(root, cached.bounds) else findFirstEditable(root)
+        } else {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+        } ?: return false
+
+        if (targetNode.isPassword) return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    private fun findEditableNear(node: AccessibilityNodeInfo?, targetBounds: Rect): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r == targetBounds) return node
+        }
+        for (i in 0 until node.childCount) {
+            findEditableNear(node.getChild(i), targetBounds)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && !node.isPassword) return node
+        for (i in 0 until node.childCount) {
+            findFirstEditable(node.getChild(i))?.let { return it }
+        }
+        return null
     }
 
     fun scroll(down: Boolean): Boolean {

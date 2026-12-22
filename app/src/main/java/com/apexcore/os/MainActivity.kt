@@ -1,14 +1,20 @@
 package com.apexcore.os
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
@@ -29,15 +35,23 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import com.apexcore.os.auth.DeviceCodeState
 import com.apexcore.os.auth.GitHubAuthManager
 import com.apexcore.os.core.*
 import com.apexcore.os.phone.AdbBridge
 import com.apexcore.os.phone.ApexAccessibilityService
+import com.apexcore.os.phone.FileWorkspaceManager
 import com.apexcore.os.ui.theme.ApexCoreTheme
 import com.apexcore.os.ui.theme.AppThemeMode
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -46,51 +60,88 @@ data class FeedEntry(
     val prompt: String,
     val mode: SwarmMode,
     val workers: List<WorkerResult>,
-    val note: String? = null
+    val reply: String? = null,
+    val actionLogs: List<String> = emptyList()
 )
 
 class MainActivity : ComponentActivity() {
     private lateinit var authManager: GitHubAuthManager
+    private lateinit var settingsStore: AppSettingsStore
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         authManager = GitHubAuthManager(this)
-        intent?.data?.let { authManager.handleOAuthCallback(it) }
+        settingsStore = AppSettingsStore(this)
 
         setContent {
-            ApexCoreApp(authManager = authManager)
+            ApexCoreApp(authManager = authManager, store = settingsStore)
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        intent.data?.let { authManager.handleOAuthCallback(it) }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ApexCoreApp(authManager: GitHubAuthManager) {
+fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
     val context = LocalContext.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val orchestrator = remember { AgentOrchestrator() }
 
-    var themeMode by remember { mutableStateOf(AppThemeMode.MINIMAL_LIGHT) }
+    // Persistent states backed by AppSettingsStore
+    var themeMode by remember { mutableStateOf(store.themeMode) }
+    var activeProvider by remember { mutableStateOf(store.activeProvider) }
+    var enabledAgents by remember { mutableStateOf(store.enabledAgents) }
+    var adbEnabled by remember { mutableStateOf(store.adbEnabled) }
+    var ttsEnabled by remember { mutableStateOf(store.ttsEnabled) }
+
     var currentTab by remember { mutableIntStateOf(0) }
-    var enabledAgents by remember { mutableStateOf(AgentRole.entries.toSet()) }
     var feed by remember { mutableStateOf<List<FeedEntry>>(emptyList()) }
     var inputText by remember { mutableStateOf("") }
     var swarmMode by remember { mutableStateOf(SwarmMode.UNIFIED) }
+    var runningJob by remember { mutableStateOf<Job?>(null) }
+
     var pendingRiskPrompt by remember { mutableStateOf<String?>(null) }
     var pendingRiskReason by remember { mutableStateOf("") }
-    var adbEnabled by remember { mutableStateOf(false) }
     var adbAvailable by remember { mutableStateOf(false) }
+    var hasStorage by remember { mutableStateOf(FileWorkspaceManager.hasStorageAccess(context)) }
+    var a11yConnected by remember { mutableStateOf(ApexAccessibilityService.isConnected()) }
+
     var ghSession by remember { mutableStateOf(authManager.getSession()) }
+    var ghRepos by remember { mutableStateOf<List<String>>(emptyList()) }
     var showGitHubDialog by remember { mutableStateOf(false) }
     var isListening by remember { mutableStateOf(false) }
 
+    // TextToSpeech engine
+    val tts = remember {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                engine?.language = Locale.US
+            }
+        }
+        engine
+    }
+    DisposableEffect(Unit) {
+        onDispose { tts?.shutdown() }
+    }
+
     LaunchedEffect(Unit) {
         adbAvailable = AdbBridge.checkAvailability()
+        if (ghSession.connected) {
+            ghRepos = authManager.fetchRepos().getOrDefault(emptyList())
+        }
+    }
+
+    // Refresh permission badges whenever user switches to Settings or Home
+    LaunchedEffect(currentTab) {
+        hasStorage = FileWorkspaceManager.hasStorageAccess(context)
+        a11yConnected = ApexAccessibilityService.isConnected()
+    }
+
+    fun speakIfEnabled(text: String) {
+        if (ttsEnabled && text.isNotBlank()) {
+            tts?.speak(text.take(350), TextToSpeech.QUEUE_FLUSH, null, "apex_reply")
+        }
     }
 
     fun executePrompt(prompt: String, bypassRisk: Boolean = false) {
@@ -108,13 +159,15 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
                 is FastCommand.Scroll -> svc?.scroll(fast.down) ?: false
                 is FastCommand.OpenApp -> svc?.launchAppByName(fast.query) ?: false
             }
+            val msg = if (ok) "Executed via local fast-path." else "Enable Accessibility Service in Settings to run device actions."
             feed = feed + FeedEntry(
                 id = System.nanoTime(),
                 prompt = clean,
                 mode = SwarmMode.MORPHED,
                 workers = emptyList(),
-                note = if (ok) "Executed via local fast-path." else "Enable Accessibility Service in Settings to run device actions."
+                reply = msg
             )
+            speakIfEnabled(msg)
             return
         }
 
@@ -131,24 +184,43 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
         swarmMode = targetMode
         val entryId = System.nanoTime()
         val initialWorkers = enabledAgents.map { WorkerResult(it, "Queued", "Waiting...") }
+        val historySnippet = feed.takeLast(3).joinToString("\n") { "User: ${it.prompt}\nAssistant: ${it.reply.orEmpty()}" }
         feed = feed + FeedEntry(entryId, clean, targetMode, initialWorkers)
 
-        scope.launch {
-            val results = orchestrator.runParallel(clean, enabledAgents) { updated ->
+        runningJob?.cancel()
+        runningJob = scope.launch {
+            try {
+                val outcome = orchestrator.execute(
+                    context = context,
+                    store = store,
+                    prompt = clean,
+                    historySnippet = historySnippet,
+                    enabledAgents = enabledAgents
+                ) { updated ->
+                    feed = feed.map { item ->
+                        if (item.id == entryId) {
+                            item.copy(workers = item.workers.map { if (it.role == updated.role) updated else it })
+                        } else item
+                    }
+                }
                 feed = feed.map { item ->
                     if (item.id == entryId) {
-                        item.copy(workers = item.workers.map { if (it.role == updated.role) updated else it })
+                        item.copy(
+                            workers = outcome.workers,
+                            reply = outcome.reply,
+                            actionLogs = outcome.actionLogs
+                        )
                     } else item
                 }
+                speakIfEnabled(outcome.reply)
+            } finally {
+                swarmMode = SwarmMode.UNIFIED
+                runningJob = null
             }
-            feed = feed.map { item ->
-                if (item.id == entryId) item.copy(workers = results) else item
-            }
-            swarmMode = SwarmMode.UNIFIED
         }
     }
 
-    fun startVoiceInput() {
+    fun launchSpeechRecognizer() {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) return
         val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -175,15 +247,49 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
         recognizer.startListening(intent)
     }
 
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchSpeechRecognizer()
+    }
+
+    fun onMicClicked() {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            launchSpeechRecognizer()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     ApexCoreTheme(mode = themeMode) {
+        val bgColor = MaterialTheme.colorScheme.background
+        val isDark = themeMode == AppThemeMode.MATTE_CHARCOAL || themeMode == AppThemeMode.SOFT_SLATE
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            window.statusBarColor = bgColor.toArgb()
+            window.navigationBarColor = bgColor.toArgb()
+            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !isDark
+        }
+
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text("Apex Core OS", style = MaterialTheme.typography.titleLarge) },
+                    title = {
+                        Column {
+                            Text("Apex Core OS", style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                "${activeProvider.label} · ${store.currentModelName()}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
                     actions = {
                         AssistChip(
                             onClick = { showGitHubDialog = true },
-                            label = { Text(if (ghSession.connected) "GitHub" else "Connect GitHub") },
+                            label = { Text(if (ghSession.connected) ghSession.username else "GitHub") },
                             leadingIcon = {
                                 Icon(
                                     imageVector = if (ghSession.connected) Icons.Outlined.CheckCircle else Icons.Outlined.Link,
@@ -227,6 +333,12 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
                 when (currentTab) {
                     0 -> HomeTab(
                         swarmMode = swarmMode,
+                        isRunning = runningJob != null,
+                        onStop = {
+                            runningJob?.cancel()
+                            runningJob = null
+                            swarmMode = SwarmMode.UNIFIED
+                        },
                         enabledAgents = enabledAgents,
                         feed = feed,
                         pendingRiskReason = pendingRiskReason,
@@ -238,7 +350,13 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
                         },
                         onDenyRisk = { pendingRiskPrompt = null },
                         onToggleAgent = { role ->
-                            enabledAgents = if (role in enabledAgents) enabledAgents - role else enabledAgents + role
+                            val next = if (role in enabledAgents && enabledAgents.size > 1) {
+                                enabledAgents - role
+                            } else {
+                                enabledAgents + role
+                            }
+                            enabledAgents = next
+                            store.enabledAgents = next
                         },
                         inputText = inputText,
                         onInputChange = { inputText = it },
@@ -247,23 +365,56 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
                             executePrompt(inputText)
                             inputText = ""
                         },
-                        onMicClick = { startVoiceInput() }
+                        onMicClick = { onMicClicked() }
                     )
-                    1 -> AgentsTab(enabledAgents = enabledAgents, onToggle = { role ->
-                        enabledAgents = if (role in enabledAgents) enabledAgents - role else enabledAgents + role
-                    })
+                    1 -> AgentsTab(
+                        enabledAgents = enabledAgents,
+                        activeProvider = activeProvider,
+                        activeModel = store.currentModelName(),
+                        onToggle = { role ->
+                            val next = if (role in enabledAgents && enabledAgents.size > 1) {
+                                enabledAgents - role
+                            } else {
+                                enabledAgents + role
+                            }
+                            enabledAgents = next
+                            store.enabledAgents = next
+                        }
+                    )
                     2 -> SettingsTab(
+                        store = store,
                         themeMode = themeMode,
-                        onThemeChange = { themeMode = it },
+                        onThemeChange = {
+                            themeMode = it
+                            store.themeMode = it
+                        },
+                        activeProvider = activeProvider,
+                        onProviderChange = {
+                            activeProvider = it
+                            store.activeProvider = it
+                        },
+                        ttsEnabled = ttsEnabled,
+                        onToggleTts = {
+                            ttsEnabled = it
+                            store.ttsEnabled = it
+                        },
                         adbEnabled = adbEnabled,
                         adbAvailable = adbAvailable,
-                        onToggleAdb = { adbEnabled = it },
-                        a11yConnected = ApexAccessibilityService.isConnected(),
+                        onToggleAdb = {
+                            adbEnabled = it
+                            store.adbEnabled = it
+                        },
+                        hasStorage = hasStorage,
+                        onOpenStorage = {
+                            context.startActivity(FileWorkspaceManager.buildManageStorageIntent(context))
+                        },
+                        a11yConnected = a11yConnected,
                         onOpenAccessibility = {
                             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                         },
                         ghConnected = ghSession.connected,
                         ghLabel = if (ghSession.connected) "${ghSession.username} (${ghSession.method.name})" else "Not connected",
+                        ghRepos = ghRepos,
                         onOpenGitHub = { showGitHubDialog = true }
                     )
                 }
@@ -272,21 +423,20 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
 
         if (showGitHubDialog) {
             GitHubConnectDialog(
+                authManager = authManager,
                 session = ghSession,
                 onDismiss = { showGitHubDialog = false },
-                onWebAuthorize = { clientId ->
-                    context.startActivity(authManager.buildWebAuthorizeIntent(clientId))
-                    showGitHubDialog = false
-                },
-                onSaveToken = { token ->
-                    if (authManager.savePersonalToken(token)) {
-                        ghSession = authManager.getSession()
-                        showGitHubDialog = false
+                onConnected = { updated ->
+                    ghSession = updated
+                    scope.launch {
+                        ghRepos = authManager.fetchRepos().getOrDefault(emptyList())
                     }
+                    showGitHubDialog = false
                 },
                 onDisconnect = {
                     authManager.disconnect()
                     ghSession = authManager.getSession()
+                    ghRepos = emptyList()
                     showGitHubDialog = false
                 }
             )
@@ -297,6 +447,8 @@ fun ApexCoreApp(authManager: GitHubAuthManager) {
 @Composable
 private fun ColumnScope.HomeTab(
     swarmMode: SwarmMode,
+    isRunning: Boolean,
+    onStop: () -> Unit,
     enabledAgents: Set<AgentRole>,
     feed: List<FeedEntry>,
     pendingRiskReason: String,
@@ -310,7 +462,6 @@ private fun ColumnScope.HomeTab(
     onSend: () -> Unit,
     onMicClick: () -> Unit
 ) {
-    // Jellico-inspired Morph & Split status card
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -321,13 +472,24 @@ private fun ColumnScope.HomeTab(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            AnimatedContent(targetState = swarmMode, label = "swarm_mode") { mode ->
-                val headline = when (mode) {
-                    SwarmMode.UNIFIED -> "Unified Agent Ready"
-                    SwarmMode.MORPHED -> "Morphed to Specialist"
-                    SwarmMode.SPLIT_PARALLEL -> "Split into ${enabledAgents.size} Parallel Agents"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AnimatedContent(targetState = swarmMode, label = "swarm_mode") { mode ->
+                    val headline = when (mode) {
+                        SwarmMode.UNIFIED -> "Unified Agent Ready"
+                        SwarmMode.MORPHED -> "Morphed to Specialist"
+                        SwarmMode.SPLIT_PARALLEL -> "Split into ${enabledAgents.size} Parallel Agents"
+                    }
+                    Text(headline, style = MaterialTheme.typography.titleMedium)
                 }
-                Text(headline, style = MaterialTheme.typography.titleMedium)
+                if (isRunning) {
+                    TextButton(onClick = onStop) {
+                        Text("Stop", color = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
             Spacer(Modifier.height(8.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -384,7 +546,7 @@ private fun ColumnScope.HomeTab(
                         Text("Ready when you are", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Type or speak a command. Simple actions run locally; complex tasks split across OpenClaw, OpenCode, Antigravity, and SkySurf.",
+                            "Add your Gemini, OpenRouter, or OpenCode key in Settings → AI & API Keys, or test fast commands like 'open Chrome' and 'scroll down'.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -413,17 +575,26 @@ private fun ColumnScope.HomeTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (entry.note != null) {
-                            Text(entry.note, style = MaterialTheme.typography.bodyMedium)
+                        if (entry.reply != null) {
+                            Text(entry.reply, style = MaterialTheme.typography.bodyMedium)
                         }
-                        entry.workers.forEach { w ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("${w.role.title} · ${w.summary}", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                Spacer(Modifier.width(8.dp))
-                                Text(w.status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                        if (entry.actionLogs.isNotEmpty()) {
+                            HorizontalDivider()
+                            entry.actionLogs.forEach { log ->
+                                Text("• $log", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                            }
+                        }
+                        if (entry.workers.isNotEmpty()) {
+                            HorizontalDivider()
+                            entry.workers.forEach { w ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("${w.role.title} · ${w.summary}", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(w.status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                                }
                             }
                         }
                     }
@@ -432,7 +603,6 @@ private fun ColumnScope.HomeTab(
         }
     }
 
-    // Bottom Command Dock
     Surface(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -473,11 +643,28 @@ private fun ColumnScope.HomeTab(
 }
 
 @Composable
-private fun AgentsTab(enabledAgents: Set<AgentRole>, onToggle: (AgentRole) -> Unit) {
+private fun AgentsTab(
+    enabledAgents: Set<AgentRole>,
+    activeProvider: AiProvider,
+    activeModel: String,
+    onToggle: (AgentRole) -> Unit
+) {
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("Active Brain: ${activeProvider.label}", fontWeight = FontWeight.SemiBold)
+                    Text("Model: $activeModel", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
         items(AgentRole.entries) { role ->
             val enabled = role in enabledAgents
             Surface(
@@ -506,17 +693,36 @@ private fun AgentsTab(enabledAgents: Set<AgentRole>, onToggle: (AgentRole) -> Un
 
 @Composable
 private fun SettingsTab(
+    store: AppSettingsStore,
     themeMode: AppThemeMode,
     onThemeChange: (AppThemeMode) -> Unit,
+    activeProvider: AiProvider,
+    onProviderChange: (AiProvider) -> Unit,
+    ttsEnabled: Boolean,
+    onToggleTts: (Boolean) -> Unit,
     adbEnabled: Boolean,
     adbAvailable: Boolean,
     onToggleAdb: (Boolean) -> Unit,
+    hasStorage: Boolean,
+    onOpenStorage: () -> Unit,
     a11yConnected: Boolean,
     onOpenAccessibility: () -> Unit,
     ghConnected: Boolean,
     ghLabel: String,
+    ghRepos: List<String>,
     onOpenGitHub: () -> Unit
 ) {
+    var geminiKey by remember { mutableStateOf(store.geminiApiKey) }
+    var geminiModel by remember { mutableStateOf(store.geminiModel) }
+    var openRouterKey by remember { mutableStateOf(store.openRouterApiKey) }
+    var openRouterModel by remember { mutableStateOf(store.openRouterModel) }
+    var openCodeKey by remember { mutableStateOf(store.openCodeApiKey) }
+    var openCodeEndpoint by remember { mutableStateOf(store.openCodeEndpoint) }
+    var openCodeModel by remember { mutableStateOf(store.openCodeModel) }
+    var openClawUrl by remember { mutableStateOf(store.openClawUrl) }
+    var workspacePath by remember { mutableStateOf(store.workspacePath) }
+    var savedBanner by remember { mutableStateOf(false) }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -534,7 +740,126 @@ private fun SettingsTab(
                 }
             }
         }
+
         item {
+            Text("AI & API Keys", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(AiProvider.entries) { p ->
+                    FilterChip(
+                        selected = activeProvider == p,
+                        onClick = { onProviderChange(p) },
+                        label = { Text(p.label) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when (activeProvider) {
+                        AiProvider.GEMINI -> {
+                            OutlinedTextField(
+                                value = geminiKey,
+                                onValueChange = { geminiKey = it; savedBanner = false },
+                                label = { Text("Gemini API Key") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = geminiModel,
+                                onValueChange = { geminiModel = it; savedBanner = false },
+                                label = { Text("Gemini Model") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        AiProvider.OPENROUTER -> {
+                            OutlinedTextField(
+                                value = openRouterKey,
+                                onValueChange = { openRouterKey = it; savedBanner = false },
+                                label = { Text("OpenRouter API Key") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = openRouterModel,
+                                onValueChange = { openRouterModel = it; savedBanner = false },
+                                label = { Text("OpenRouter Model") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        AiProvider.OPENCODE -> {
+                            OutlinedTextField(
+                                value = openCodeKey,
+                                onValueChange = { openCodeKey = it; savedBanner = false },
+                                label = { Text("OpenCode / Custom API Key") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = openCodeEndpoint,
+                                onValueChange = { openCodeEndpoint = it; savedBanner = false },
+                                label = { Text("Endpoint URL") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = openCodeModel,
+                                onValueChange = { openCodeModel = it; savedBanner = false },
+                                label = { Text("Model ID") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        AiProvider.OPENCLAW -> {
+                            OutlinedTextField(
+                                value = openClawUrl,
+                                onValueChange = { openClawUrl = it; savedBanner = false },
+                                label = { Text("OpenClaw Gateway URL") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = workspacePath,
+                        onValueChange = { workspacePath = it; savedBanner = false },
+                        label = { Text("File Workspace Folder") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            store.geminiApiKey = geminiKey
+                            store.geminiModel = geminiModel
+                            store.openRouterApiKey = openRouterKey
+                            store.openRouterModel = openRouterModel
+                            store.openCodeApiKey = openCodeKey
+                            store.openCodeEndpoint = openCodeEndpoint
+                            store.openCodeModel = openCodeModel
+                            store.openClawUrl = openClawUrl
+                            store.workspacePath = workspacePath
+                            savedBanner = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (savedBanner) "Saved ✓" else "Save API Settings")
+                    }
+                }
+            }
+        }
+
+        item {
+            Text("Permissions & Connections", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -548,11 +873,36 @@ private fun SettingsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("GitHub Account", fontWeight = FontWeight.SemiBold)
                             Text(ghLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Text(if (ghConnected) "Manage" else "Connect", color = MaterialTheme.colorScheme.secondary)
+                    }
+                    if (ghRepos.isNotEmpty()) {
+                        Text(
+                            "Recent repos: ${ghRepos.take(4).joinToString(", ")}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenStorage() },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("All Files Access (Read/Edit Files)", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (hasStorage) "Granted ✓" else "Tap to allow file read/write",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(Icons.Outlined.ChevronRight, contentDescription = null)
                     }
                     HorizontalDivider()
                     Row(
@@ -562,10 +912,10 @@ private fun SettingsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Accessibility Service", fontWeight = FontWeight.SemiBold)
                             Text(
-                                if (a11yConnected) "Active" else "Tap to enable screen control",
+                                if (a11yConnected) "Active ✓" else "Tap to enable screen control",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -579,9 +929,21 @@ private fun SettingsTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            Text("Voice Replies (TTS)", fontWeight = FontWeight.SemiBold)
+                            Text("Speak answers aloud", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = ttsEnabled, onCheckedChange = onToggleTts)
+                    }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("ADB Bridge", fontWeight = FontWeight.SemiBold)
                             Text(
-                                if (adbAvailable) "ADB binary detected" else "Enable USB/Wireless debugging",
+                                if (adbAvailable) "ADB detected" else "Optional wireless/USB debug",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -596,14 +958,17 @@ private fun SettingsTab(
 
 @Composable
 private fun GitHubConnectDialog(
+    authManager: GitHubAuthManager,
     session: com.apexcore.os.auth.GitHubSession,
     onDismiss: () -> Unit,
-    onWebAuthorize: (String) -> Unit,
-    onSaveToken: (String) -> Unit,
+    onConnected: (com.apexcore.os.auth.GitHubSession) -> Unit,
     onDisconnect: () -> Unit
 ) {
-    var clientId by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     var pat by remember { mutableStateOf("") }
+    var deviceState by remember { mutableStateOf<DeviceCodeState?>(null) }
+    var statusText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -611,34 +976,73 @@ private fun GitHubConnectDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (session.connected) {
-                    Text("Signed in via ${session.method.name}: ${session.username}")
+                    Text("Signed in as ${session.username} (${session.method.name})")
                 }
-                OutlinedTextField(
-                    value = clientId,
-                    onValueChange = { clientId = it },
-                    label = { Text("OAuth App Client ID (Web Flow)") },
-                    singleLine = true
-                )
+                if (deviceState != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("Code copied: ${deviceState!!.userCode}", fontWeight = FontWeight.Bold)
+                            Text("Paste it in the browser and tap Authorize.", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
                 Button(
-                    onClick = { if (clientId.isNotBlank()) onWebAuthorize(clientId.trim()) },
-                    enabled = clientId.isNotBlank(),
+                    onClick = {
+                        busy = true
+                        statusText = "Requesting GitHub code..."
+                        scope.launch {
+                            authManager.startDeviceFlow().fold(
+                                onSuccess = { state ->
+                                    deviceState = state
+                                    authManager.copyAndOpenBrowser(state)
+                                    statusText = "Waiting for browser authorization..."
+                                    authManager.pollDeviceToken(state).fold(
+                                        onSuccess = { s -> busy = false; onConnected(s) },
+                                        onFailure = { e -> busy = false; statusText = e.message ?: "Failed" }
+                                    )
+                                },
+                                onFailure = { e ->
+                                    busy = false
+                                    statusText = e.message ?: "Device flow failed"
+                                }
+                            )
+                        }
+                    },
+                    enabled = !busy,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Authorize App via Browser")
+                    Text("1-Tap Authorize in Browser")
                 }
                 HorizontalDivider()
                 OutlinedTextField(
                     value = pat,
                     onValueChange = { pat = it },
                     label = { Text("Or Personal Access Token (PAT)") },
-                    singleLine = true
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedButton(
-                    onClick = { onSaveToken(pat) },
-                    enabled = pat.isNotBlank(),
+                    onClick = {
+                        busy = true
+                        statusText = "Verifying token..."
+                        scope.launch {
+                            authManager.verifyAndSavePersonalToken(pat).fold(
+                                onSuccess = { s -> busy = false; onConnected(s) },
+                                onFailure = { e -> busy = false; statusText = e.message ?: "Invalid token" }
+                            )
+                        }
+                    },
+                    enabled = pat.isNotBlank() && !busy,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Save Token")
+                    Text("Verify & Save Token")
+                }
+                if (statusText.isNotBlank()) {
+                    Text(statusText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                 }
             }
         },
