@@ -24,16 +24,6 @@ class AppSettingsStore(context: Context) {
         )
     }
 
-    init {
-        // Migrate broken legacy built-in endpoint/model from earlier installs
-        if (activeProviderId == "builtin_free") {
-            if (activeApiBase.endsWith("/openai") || activeModelId == "openai-fast") {
-                activeApiBase = "https://text.pollinations.ai/"
-                activeModelId = "openai"
-            }
-        }
-    }
-
     var themeMode: AppThemeMode
         get() = runCatching {
             AppThemeMode.valueOf(prefs.getString("theme_mode", AppThemeMode.WARM_CREAM.name)!!)
@@ -60,6 +50,15 @@ class AppSettingsStore(context: Context) {
     var activeNpmSdk: String
         get() = prefs.getString("active_npm_sdk", "@ai-sdk/openai-compatible") ?: "@ai-sdk/openai-compatible"
         set(value) { prefs.edit().putString("active_npm_sdk", value).apply() }
+
+    init {
+        if (activeProviderId == "builtin_free") {
+            if (activeApiBase.endsWith("/openai") || activeModelId == "openai-fast") {
+                activeApiBase = "https://text.pollinations.ai/"
+                activeModelId = "openai"
+            }
+        }
+    }
 
     var enabledAgents: Set<AgentRole>
         get() {
