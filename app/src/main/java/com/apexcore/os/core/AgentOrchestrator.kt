@@ -38,7 +38,8 @@ data class ExecutionOutcome(
 /**
  * Multi-Step Autonomous Morph & Split Orchestrator:
  * - Gathers live screen + workspace context in parallel.
- * - Runs up to 5 autonomous AI -> Action -> Observation turns until finished.
+ * - Supports multi-line FILE and PYTHON blocks as well as single-line ACTIONs.
+ * - Enforces RiskGuard on AI-generated actions too.
  */
 class AgentOrchestrator {
 
@@ -75,7 +76,7 @@ class AgentOrchestrator {
                 val res = when (role) {
                     AgentRole.OPENCLAW -> WorkerResult(role, "Ready", "${store.activeProviderName} · ${store.activeModelId}")
                     AgentRole.OPENCODE -> {
-                        val filesNote = if (hasStorage) "Files ready (${store.workspacePath})" else "Storage permission off"
+                        val filesNote = if (hasStorage) "Storage access ready" else "Storage permission off"
                         WorkerResult(role, "Ready", filesNote)
                     }
                     AgentRole.ANTIGRAVITY -> WorkerResult(role, "Thinking", "Calling ${store.activeModelId}...")
@@ -91,12 +92,11 @@ class AgentOrchestrator {
         val initialWorkers = workerJobs.awaitAll()
 
         val systemPrompt = """
-            You are Apex Core OS, an autonomous Android multi-agent assistant.
-            Active Agents: ${targets.joinToString { it.title }}
-            Workspace Path: ${store.workspacePath} (Storage Access: $hasStorage)
+            You are Apex Core OS, a concise Android multi-agent assistant.
+            Default Workspace: ${store.workspacePath} (Storage Access: $hasStorage)
             Accessibility Connected: ${svc != null}
 
-            If you need to inspect files, run Python, or control the phone, emit ACTION lines (one per line) and wait for the observation:
+            Only emit ACTION lines or blocks when the user asks you to inspect files, run Python, or control the phone:
             ACTION: OPEN <app name>
             ACTION: TAP <node id or label>
             ACTION: TYPE <node id> | <text>
@@ -105,10 +105,19 @@ class AgentOrchestrator {
             ACTION: HOME
             ACTION: FILE_LIST <directory path>
             ACTION: FILE_READ <file path>
-            ACTION: FILE_WRITE <file path> | <content>
+            ACTION: FILE_WRITE <file path> | <single-line content>
             ACTION: PYTHON_RUN <single-line python code>
 
-            When the task is complete and no more actions are needed, give your final clear English reply without any ACTION: lines.
+            For multi-line files or Python scripts, use blocks:
+            <<<FILE /path/to/file>>>
+            content...
+            <<<END_FILE>>>
+
+            <<<PYTHON>>>
+            print("hello")
+            <<<END_PYTHON>>>
+
+            Otherwise answer directly in clear English with no ACTION lines.
         """.trimIndent()
 
         val turns = mutableListOf(
@@ -124,20 +133,24 @@ class AgentOrchestrator {
 
         val allActionLogs = mutableListOf<String>()
         var finalReply = "Done."
+        var usedFallback = false
 
-        // Multi-step autonomous loop (up to 5 steps)
         for (step in 1..5) {
             var aiResult = LiveBrainClient.ask(store, systemPrompt, turns)
-            // Automatic fallback to Built-in Free if OpenCode public quota hits 429/unavailable
             if (aiResult.isFailure && store.activeProviderId == "opencode" && store.getApiKey("opencode").isBlank()) {
-                aiResult = LiveBrainClient.askDirect(
+                val fallback = LiveBrainClient.askDirect(
                     providerId = "builtin_free",
-                    apiBase = "https://text.pollinations.ai/openai",
+                    apiBase = "https://text.pollinations.ai/",
                     apiKey = "",
                     modelId = "openai",
+                    npmSdk = "pollinations-plain",
                     systemPrompt = systemPrompt,
                     turns = turns
                 )
+                if (fallback.isSuccess) {
+                    aiResult = fallback
+                    usedFallback = true
+                }
             }
             val rawReply = aiResult.getOrElse { err ->
                 val updated = initialWorkers.map {
@@ -155,26 +168,39 @@ class AgentOrchestrator {
 
             turns.add(ChatTurn("assistant", rawReply))
 
-            val stepActions = mutableListOf<String>()
-            val cleanLines = mutableListOf<String>()
-            for (line in rawReply.lines()) {
-                val trimmed = line.trim()
-                if (trimmed.startsWith("ACTION:", ignoreCase = true)) {
-                    stepActions.add(trimmed.substringAfter(":").trim())
-                } else {
-                    cleanLines.add(line)
-                }
-            }
+            val parsed = parseBlocksAndActions(rawReply)
+            finalReply = parsed.displayText.ifBlank { finalReply }
 
-            finalReply = cleanLines.joinToString("\n").trim().ifBlank { finalReply }
-            if (stepActions.isEmpty()) break
+            val hasWork = parsed.actions.isNotEmpty() || parsed.files.isNotEmpty() || parsed.pythonScripts.isNotEmpty()
+            if (!hasWork) break
 
             val observations = mutableListOf<String>()
-            for (cmd in stepActions) {
-                val obs = runAction(context, svc, cmd)
+            for (cmd in parsed.actions) {
+                val risk = RiskGuard.evaluate(cmd)
+                val obs = if (risk.requiresApproval) {
+                    "Blocked by RiskGuard (${risk.reason})"
+                } else {
+                    runAction(context, svc, cmd)
+                }
                 allActionLogs.add("Step $step: $obs")
                 observations.add(obs)
-                delay(300)
+                delay(250)
+            }
+            for ((path, content) in parsed.files) {
+                val obs = FileWorkspaceManager.writeFile(path, content).fold(
+                    onSuccess = { it },
+                    onFailure = { "File write error: ${it.message}" }
+                )
+                allActionLogs.add("Step $step: $obs")
+                observations.add(obs)
+            }
+            for (code in parsed.pythonScripts) {
+                val obs = PythonRunner.runScript(code, context.cacheDir).fold(
+                    onSuccess = { "Python output:\n$it" },
+                    onFailure = { "Python error: ${it.message}" }
+                )
+                allActionLogs.add("Step $step: $obs")
+                observations.add(obs)
             }
 
             val updatedScreen = svc?.readScreenSummary().orEmpty()
@@ -193,7 +219,10 @@ class AgentOrchestrator {
 
         val finalWorkers = initialWorkers.map { w ->
             when (w.role) {
-                AgentRole.ANTIGRAVITY -> w.copy(status = "Done", summary = "Completed via ${store.activeModelId}")
+                AgentRole.ANTIGRAVITY -> w.copy(
+                    status = "Done",
+                    summary = if (usedFallback) "Answered via Built-in Free fallback" else "Answered via ${store.activeModelId}"
+                )
                 AgentRole.SKYSURF_ADB -> w.copy(
                     status = "Done",
                     summary = if (allActionLogs.isEmpty()) w.summary else "${allActionLogs.size} action(s) executed"
@@ -208,6 +237,63 @@ class AgentOrchestrator {
             workers = finalWorkers,
             actionLogs = allActionLogs
         )
+    }
+
+    private data class ParsedReply(
+        val displayText: String,
+        val actions: List<String>,
+        val files: List<Pair<String, String>>,
+        val pythonScripts: List<String>
+    )
+
+    private fun parseBlocksAndActions(raw: String): ParsedReply {
+        val actions = mutableListOf<String>()
+        val files = mutableListOf<Pair<String, String>>()
+        val pythons = mutableListOf<String>()
+        val display = mutableListOf<String>()
+
+        var currentFilePath: String? = null
+        var inPython = false
+        val buffer = StringBuilder()
+
+        for (line in raw.lines()) {
+            val trimmed = line.trim()
+            when {
+                currentFilePath != null -> {
+                    if (trimmed == "<<<END_FILE>>>") {
+                        files.add(currentFilePath!! to buffer.toString())
+                        currentFilePath = null
+                        buffer.setLength(0)
+                    } else {
+                        if (buffer.isNotEmpty()) buffer.append('\n')
+                        buffer.append(line)
+                    }
+                }
+                inPython -> {
+                    if (trimmed == "<<<END_PYTHON>>>") {
+                        pythons.add(buffer.toString())
+                        inPython = false
+                        buffer.setLength(0)
+                    } else {
+                        if (buffer.isNotEmpty()) buffer.append('\n')
+                        buffer.append(line)
+                    }
+                }
+                trimmed.startsWith("<<<FILE ") && trimmed.endsWith(">>>") -> {
+                    currentFilePath = trimmed.removePrefix("<<<FILE ").removeSuffix(">>>").trim()
+                    buffer.setLength(0)
+                }
+                trimmed == "<<<PYTHON>>>" -> {
+                    inPython = true
+                    buffer.setLength(0)
+                }
+                trimmed.startsWith("ACTION:", ignoreCase = true) -> {
+                    actions.add(trimmed.substringAfter(":").trim())
+                }
+                else -> display.add(line)
+            }
+        }
+        return ParsedReply(display.joinToString("\n").trim(), actions, files, pythons)
     }
 
     private suspend fun runAction(

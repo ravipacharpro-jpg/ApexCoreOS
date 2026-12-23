@@ -103,7 +103,19 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
     var loadingCatalog by remember { mutableStateOf(false) }
 
     var currentTab by remember { mutableIntStateOf(0) }
-    var feed by remember { mutableStateOf<List<FeedEntry>>(emptyList()) }
+    var feed by remember {
+        mutableStateOf(
+            store.loadFeedSnapshot().mapIndexed { idx, (p, r) ->
+                FeedEntry(
+                    id = 1000L + idx,
+                    prompt = p,
+                    mode = SwarmMode.UNIFIED,
+                    workers = emptyList(),
+                    reply = r
+                )
+            }
+        )
+    }
     var inputText by remember { mutableStateOf("") }
     var swarmMode by remember { mutableStateOf(SwarmMode.UNIFIED) }
     var runningJob by remember { mutableStateOf<Job?>(null) }
@@ -177,6 +189,7 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                 workers = emptyList(),
                 reply = msg
             )
+            store.saveFeedSnapshot(feed.map { it.prompt to it.reply.orEmpty() })
             speakIfEnabled(msg)
             return
         }
@@ -222,6 +235,7 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                         )
                     } else item
                 }
+                store.saveFeedSnapshot(feed.map { it.prompt to it.reply.orEmpty() })
                 speakIfEnabled(outcome.reply)
             } finally {
                 swarmMode = SwarmMode.UNIFIED
@@ -294,6 +308,16 @@ fun ApexCoreApp(authManager: GitHubAuthManager, store: AppSettingsStore) {
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    },
+                    actions = {
+                        if (currentTab == 0 && feed.isNotEmpty()) {
+                            IconButton(onClick = {
+                                feed = emptyList()
+                                store.clearFeedSnapshot()
+                            }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear chat")
+                            }
                         }
                     }
                 )
@@ -572,7 +596,22 @@ private fun ColumnScope.HomeTab(
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (entry.reply != null) {
-                            Text(entry.reply, style = MaterialTheme.typography.bodyMedium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(entry.reply, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                val clipboard = LocalContext.current.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                IconButton(
+                                    onClick = {
+                                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Apex Reply", entry.reply))
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))
+                                }
+                            }
                         }
                         if (entry.actionLogs.isNotEmpty()) {
                             HorizontalDivider()

@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.apexcore.os.ui.theme.AppThemeMode
+import org.json.JSONArray
+import org.json.JSONObject
 
 class AppSettingsStore(context: Context) {
 
@@ -22,6 +24,16 @@ class AppSettingsStore(context: Context) {
         )
     }
 
+    init {
+        // Migrate broken legacy built-in endpoint/model from earlier installs
+        if (activeProviderId == "builtin_free") {
+            if (activeApiBase.endsWith("/openai") || activeModelId == "openai-fast") {
+                activeApiBase = "https://text.pollinations.ai/"
+                activeModelId = "openai"
+            }
+        }
+    }
+
     var themeMode: AppThemeMode
         get() = runCatching {
             AppThemeMode.valueOf(prefs.getString("theme_mode", AppThemeMode.WARM_CREAM.name)!!)
@@ -37,13 +49,17 @@ class AppSettingsStore(context: Context) {
         set(value) { prefs.edit().putString("active_provider_name", value).apply() }
 
     var activeApiBase: String
-        get() = prefs.getString("active_api_base", "https://text.pollinations.ai/openai")
-            ?: "https://text.pollinations.ai/openai"
+        get() = prefs.getString("active_api_base", "https://text.pollinations.ai/")
+            ?: "https://text.pollinations.ai/"
         set(value) { prefs.edit().putString("active_api_base", value.trim()).apply() }
 
     var activeModelId: String
-        get() = prefs.getString("active_model_id", "openai-fast") ?: "openai-fast"
+        get() = prefs.getString("active_model_id", "openai") ?: "openai"
         set(value) { prefs.edit().putString("active_model_id", value.trim()).apply() }
+
+    var activeNpmSdk: String
+        get() = prefs.getString("active_npm_sdk", "@ai-sdk/openai-compatible") ?: "@ai-sdk/openai-compatible"
+        set(value) { prefs.edit().putString("active_npm_sdk", value).apply() }
 
     var enabledAgents: Set<AgentRole>
         get() {
@@ -75,5 +91,29 @@ class AppSettingsStore(context: Context) {
         activeProviderName = provider.name
         activeApiBase = provider.apiBase.ifBlank { "https://api.openai.com/v1" }
         activeModelId = model.id
+        activeNpmSdk = provider.npmSdk
+    }
+
+    fun saveFeedSnapshot(entries: List<Pair<String, String>>) {
+        val arr = JSONArray()
+        entries.takeLast(20).forEach { (prompt, reply) ->
+            arr.put(JSONObject().put("p", prompt).put("r", reply))
+        }
+        prefs.edit().putString("chat_history_json", arr.toString()).apply()
+    }
+
+    fun loadFeedSnapshot(): List<Pair<String, String>> {
+        val raw = prefs.getString("chat_history_json", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                obj.getString("p") to obj.optString("r", "")
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun clearFeedSnapshot() {
+        prefs.edit().remove("chat_history_json").apply()
     }
 }

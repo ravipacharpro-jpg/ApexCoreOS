@@ -36,14 +36,14 @@ object ProviderCatalog {
         CatalogProvider(
             id = "builtin_free",
             name = "Built-in Free (No API Key)",
-            apiBase = "https://text.pollinations.ai/openai",
-            npmSdk = "@ai-sdk/openai-compatible",
+            apiBase = "https://text.pollinations.ai/",
+            npmSdk = "pollinations-plain",
             docUrl = "",
             noKeyRequired = true,
             keyHint = "",
             models = listOf(
-                CatalogModel("openai-fast", "GPT-6 Luna Instant (No Key)", isFreeTier = true, contextLimit = 128000),
-                CatalogModel("openai", "GPT-6 Luna Fast (No Key)", isFreeTier = true, contextLimit = 128000)
+                CatalogModel("openai", "Built-in Fast AI (No Key)", isFreeTier = true, contextLimit = 128000),
+                CatalogModel("mistral", "Built-in Mistral (No Key)", isFreeTier = true, contextLimit = 32768)
             )
         ),
         CatalogProvider(
