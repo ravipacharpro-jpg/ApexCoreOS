@@ -811,6 +811,13 @@ private fun ProviderConfigDialog(
     val scope = rememberCoroutineScope()
     var apiKey by remember { mutableStateOf(initialKey) }
     var showOptionalKey by remember { mutableStateOf(!provider.noKeyRequired || initialKey.isNotBlank()) }
+    var modelQuery by remember { mutableStateOf("") }
+    val visibleModels = remember(provider.models, modelQuery) {
+        if (modelQuery.isBlank()) provider.models
+        else provider.models.filter {
+            it.name.contains(modelQuery, ignoreCase = true) || it.id.contains(modelQuery, ignoreCase = true)
+        }
+    }
     var selectedModel by remember {
         mutableStateOf(provider.models.firstOrNull { it.id == currentModelId } ?: provider.models.first())
     }
@@ -876,9 +883,18 @@ private fun ProviderConfigDialog(
                     Text(testStatus, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                 }
 
-                Text("Select Model:", fontWeight = FontWeight.SemiBold)
+                Text("Select Model (${provider.models.size}):", fontWeight = FontWeight.SemiBold)
+                if (provider.models.size > 6) {
+                    OutlinedTextField(
+                        value = modelQuery,
+                        onValueChange = { modelQuery = it },
+                        placeholder = { Text("Filter models...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
                 LazyColumn(modifier = Modifier.heightIn(max = 200.dp)) {
-                    items(provider.models, key = { it.id }) { m ->
+                    items(visibleModels, key = { it.id }) { m ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
